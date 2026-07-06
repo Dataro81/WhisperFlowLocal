@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tauri::Manager;
 
 // ---- Default value functions ----
 
@@ -110,11 +109,13 @@ pub fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
 // ---- Tauri path helper ----
 
 /// Returns the canonical settings.json path for the running app.
-pub fn app_settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join("settings.json"))
-        .map_err(|e| e.to_string())
+///
+/// Resolves to `~/Library/Application Support/FlowLocal/settings.json` on macOS,
+/// `~/.local/share/FlowLocal/settings.json` on Linux, etc.
+pub fn app_settings_path(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    dirs::data_dir()
+        .ok_or_else(|| "Unable to determine data directory".to_string())
+        .map(|d| d.join("FlowLocal").join("settings.json"))
 }
 
 // ---- Tauri commands ----
