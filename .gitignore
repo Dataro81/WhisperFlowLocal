@@ -1,7 +1,10 @@
 .superpowers/
 target/
+src-tauri/target/
 node_modules/
 dist/
 *.wav
 models/
 .DS_Store
+# Unignore the src-tauri/icons directory (macOS global .gitignore blocks "Icon?" patterns)
+!src-tauri/icons/
