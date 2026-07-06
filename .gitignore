@@ -1,0 +1,7 @@
+.superpowers/
+target/
+node_modules/
+dist/
+*.wav
+models/
+.DS_Store
