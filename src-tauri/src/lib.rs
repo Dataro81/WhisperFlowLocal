@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod hotkey;
 pub mod settings;
+pub mod stt;
 
 use std::sync::{Arc, Mutex};
 
@@ -108,6 +109,11 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // ---- Initialise STT managed state ----
+            // The SttEngine is loaded lazily on the first transcription call
+            // (hotkey handler thread) to avoid blocking app launch.
+            app.manage(stt::SttState::new());
+
             // ---- Initialise audio capture ----
             // AudioCapture::new() enumerates the default input device.  If it
             // fails (no device or Microphone TCC not yet granted), we proceed
@@ -166,8 +172,7 @@ pub fn run() {
                     }
 
                     HotkeyEvent::PressEnd { mode } => {
-                        log::info!("[hotkey] press end (mode={:?}) → Idle", mode);
-                        let _ = set_tray_state(&app_handle, TrayState::Idle);
+                        log::info!("[hotkey] press end (mode={:?})", mode);
 
                         let mut guard =
                             capture_ref.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,19 +184,63 @@ pub fn run() {
                                     let dur_secs = count as f64 / 16_000.0;
                                     log::info!(
                                         "[audio] captured {} samples ({:.2}s @ 16 kHz) \
-                                         [mode={:?}] — STT wired in task 3.4",
-                                        count, dur_secs, mode
+                                         [mode={:?}]",
+                                        count,
+                                        dur_secs,
+                                        mode
                                     );
-                                    // `pcm` is dropped here; audio stays in memory
-                                    // only for this scope.  STT (task 3.4) will
-                                    // consume it via pipeline.rs instead of dropping.
+
+                                    // ── STT pipeline ─────────────────────────────────────────
+                                    let _ = set_tray_state(&app_handle, TrayState::Processing);
+
+                                    // Read the model path from settings on each call so
+                                    // that a settings change takes effect immediately.
+                                    let model_path = {
+                                        let p = settings::app_settings_path(&app_handle)
+                                            .unwrap_or_else(|_| {
+                                                std::path::PathBuf::from("settings.json")
+                                            });
+                                        settings::load_from(&p).stt_model_path
+                                    };
+
+                                    let stt = app_handle.state::<stt::SttState>();
+                                    match stt.transcribe(&pcm, &model_path) {
+                                        Ok(text) if !text.is_empty() => {
+                                            log::info!(
+                                                "[pipeline] transcript: {text:?}"
+                                            );
+                                            // Task 3.5 (inject.rs) will paste `text`
+                                            // at the cursor here.
+                                        }
+                                        Ok(_) => {
+                                            log::info!(
+                                                "[pipeline] empty transcript \
+                                                 (silent or very short recording)"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            log::error!("[pipeline] STT failed: {e}");
+                                            // Surface the error in the tray tooltip so
+                                            // the user knows the model is misconfigured.
+                                            if let Some(tray) = app_handle.tray_by_id("main") {
+                                                let _ = tray.set_tooltip(Some(
+                                                    "FlowLocal — STT model error \
+                                                     (check Settings → Model Path)",
+                                                ));
+                                            }
+                                        }
+                                    }
+
+                                    let _ = set_tray_state(&app_handle, TrayState::Idle);
                                 }
                                 Err(e) => {
                                     log::error!("[audio] stop failed: {e}");
+                                    let _ = set_tray_state(&app_handle, TrayState::Idle);
                                 }
                             }
                         } else {
                             log::warn!("[audio] press end: no audio capture was active");
+                            let _ = set_tray_state(&app_handle, TrayState::Idle);
                         }
                     }
                 }
@@ -221,6 +270,19 @@ pub fn run() {
             settings::get_settings,
             settings::set_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FlowLocal");
+        // Use build() + run(event_handler) instead of run(context) so we can
+        // hook RunEvent::Exit for ggml-metal teardown safety.
+        .build(tauri::generate_context!())
+        .expect("error while building FlowLocal")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Drop the whisper.cpp Metal context before the C++ runtime's
+                // static destructor frees the global Metal device.  Without this
+                // explicit unload, ggml-metal asserts and SIGABRTs on exit.
+                // (Handy reference §A.5 and §A.11.)
+                if let Some(stt) = app.try_state::<stt::SttState>() {
+                    stt.unload();
+                }
+            }
+        });
 }

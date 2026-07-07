@@ -26,8 +26,16 @@ log = "0.4"
 cpal = "0.16"
 rubato = "0.16"
 
+[dev-dependencies]
+# hound: read WAV files in unit tests (real transcription test in stt.rs).
+hound = "3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 handy-keys = "0.2"
+# whisper-rs: Rust bindings for whisper.cpp. The `metal` feature compiles
+# whisper.cpp with Metal GPU support (Apple Silicon).  Default features do NOT
+# include metal — pin this explicitly.
+whisper-rs = { version = "0.16", features = ["metal"] }
 
 [profile.release]
 lto = true
