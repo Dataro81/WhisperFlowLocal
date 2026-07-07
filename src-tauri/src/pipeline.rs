@@ -311,9 +311,6 @@ mod macos_pipeline {
         /// The auto-learn watcher captures the current value at spawn time and
         /// stops early when it observes a change (new hotkey press detected).
         generation: Arc<AtomicUsize>,
-        /// The `input_device` setting value that was used when the current `AudioCapture` was created.
-        /// Compared against the setting on each press-start to detect device changes.
-        capture_device: Option<String>,
     }
 
     impl Pipeline {
@@ -326,7 +323,6 @@ mod macos_pipeline {
                 captured_app: None,
                 captured_selection: None,
                 generation: Arc::new(AtomicUsize::new(0)),
-                capture_device: None,
             }
         }
 
@@ -399,19 +395,19 @@ mod macos_pipeline {
                 || guard.as_ref().map(|c| &c.created_with) != Some(&desired_device);
 
             if needs_recreate {
+                let old_device = guard.as_ref().and_then(|c| c.created_with.clone());
                 if guard.is_some() {
                     log::info!(
-                        "[pipeline] input device changed ({:?} → {:?}); recreating capture",
-                        self.capture_device,
+                        "[pipeline] device changed ({:?} → {:?}); capture recreated",
+                        old_device,
                         desired_device
                     );
                     *guard = None; // drop the old capture (sends Shutdown to its thread)
                 }
                 match AudioCapture::new(desired_device.as_deref()) {
                     Ok(cap) => {
-                        log::info!("[audio] re-enumerated input device");
+                        log::info!("[pipeline] capture created for device {:?}", cap.created_with);
                         *guard = Some(cap);
-                        self.capture_device = desired_device.clone();
                     }
                     Err(e) => log::warn!("[audio] enumerate failed: {e}"),
                 }
@@ -420,12 +416,11 @@ mod macos_pipeline {
             // capture was created (the needs_recreate path only fires on device-name
             // changes, not on physical disconnects).  Drop the dead capture, recreate
             // once (new() already falls back to system default if preferred is gone),
-            // and retry start() — keeping self.capture_device in sync with the guard.
+            // and retry start().
             let start_result = guard.as_mut().map(|cap| cap.start());
             if let Some(Err(e)) = start_result {
                 log::error!("[audio] start failed: {e}; recreating capture to recover from stale device");
                 *guard = None;
-                self.capture_device = None; // keep pair in sync; restores recreate on next press if retry also fails
                 match AudioCapture::new(desired_device.as_deref()) {
                     Ok(mut new_cap) => {
                         log::warn!("[audio] capture recreated after start failure; retrying start");
@@ -433,8 +428,8 @@ mod macos_pipeline {
                             log::error!("[audio] retry start also failed: {e2}; proceeding without audio this press");
                             // guard is None; on_press_end handles the no-capture case gracefully.
                         } else {
+                            log::info!("[pipeline] retry start succeeded after recreate");
                             *guard = Some(new_cap);
-                            self.capture_device = desired_device.clone();
                         }
                     }
                     Err(e2) => {
