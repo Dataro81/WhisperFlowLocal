@@ -46,6 +46,10 @@ fn default_partials_enabled() -> bool {
     true
 }
 
+fn default_auto_learn() -> bool {
+    true
+}
+
 fn default_partial_model_path() -> String {
     let manifest_dir = env!("CARGO_MANIFEST_DIR"); // <repo>/src-tauri
     let repo_root = Path::new(manifest_dir)
@@ -121,6 +125,13 @@ pub struct Settings {
     #[serde(default = "default_partial_model_path")]
     pub partial_model_path: String,
 
+    /// Whether to enable auto-learn: after each injection the pipeline watches
+    /// the clipboard for ~30 s and creates an `enabled=0` suggestion row when
+    /// the user makes a single-word correction (copying a close edit of the
+    /// injected text).  Disabling this stops all clipboard-watching.
+    #[serde(default = "default_auto_learn")]
+    pub auto_learn: bool,
+
     /// Unknown/future fields, preserved verbatim on rewrite.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -139,6 +150,7 @@ impl Default for Settings {
             partials_enabled: default_partials_enabled(),
             partial_model_path: default_partial_model_path(),
             app_categories: default_app_categories(),
+            auto_learn: default_auto_learn(),
             extra: HashMap::new(),
         }
     }
@@ -225,6 +237,7 @@ mod tests {
             partials_enabled: false,
             partial_model_path: "/tmp/base.en.bin".to_string(),
             app_categories: HashMap::new(),
+            auto_learn: false,
             extra: HashMap::new(),
         };
 

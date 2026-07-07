@@ -151,9 +151,9 @@ pub use macos_pipeline::Pipeline;
 #[cfg(target_os = "macos")]
 mod macos_pipeline {
     use super::{PipelineStateMachine, TranscriptEvent};
-    use crate::{audio::AudioCapture, cleanup, context, inject, set_tray_state, settings, stt, TrayState};
+    use crate::{audio::AudioCapture, cleanup, context, dictionary, inject, set_tray_state, settings, stt, TrayState};
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     };
     use tauri::{AppHandle, Emitter, Manager};
@@ -277,6 +277,11 @@ mod macos_pipeline {
         /// for the LLM cleanup pass.  Cleared at the start of each dictation
         /// so stale context never bleeds into a new session.
         captured_app: Option<context::AppInfo>,
+        /// Monotonically increasing counter incremented on every press-start.
+        ///
+        /// The auto-learn watcher captures the current value at spawn time and
+        /// stops early when it observes a change (new hotkey press detected).
+        generation: Arc<AtomicUsize>,
     }
 
     impl Pipeline {
@@ -287,6 +292,7 @@ mod macos_pipeline {
                 capture,
                 partial_ticker: None,
                 captured_app: None,
+                generation: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -295,6 +301,10 @@ mod macos_pipeline {
             if self.sm.on_press_start().is_none() {
                 return;
             }
+
+            // Increment generation counter to signal any running auto-learn
+            // watcher that a new dictation cycle has started.
+            self.generation.fetch_add(1, Ordering::Relaxed);
 
             // ── Capture frontmost app FIRST ───────────────────────────────────
             // Must run before any UI change (tray icon, overlay) that might
@@ -471,6 +481,26 @@ mod macos_pipeline {
 
             log::info!("[pipeline] raw transcript: {transcript:?}");
 
+            // ── Dictionary apply (both paths) ─────────────────────────────
+            // Pipeline order (ARCHITECTURE.md binding):
+            //   STT → dictionary.apply → cleanup(with glossary) → inject
+            //   STT → dictionary.apply → inject          (raw / ≤50 chars)
+            let (dict_applied, glossary) = {
+                let dict_state = self.app.state::<dictionary::DictionaryState>();
+                let entries = dict_state.get_enabled_entries();
+                let entries_ref: Vec<(&str, &str)> = entries
+                    .iter()
+                    .map(|(w, r)| (w.as_str(), r.as_str()))
+                    .collect();
+                let applied = dictionary::apply_substitutions(&entries_ref, &transcript);
+                let right_vals: Vec<&str> = entries.iter().map(|(_, r)| r.as_str()).collect();
+                let gloss = dictionary::build_glossary(&right_vals);
+                (applied, gloss)
+            };
+            if dict_applied != transcript {
+                log::info!("[dictionary] applied substitutions: {dict_applied:?}");
+            }
+
             // ── Cleanup (LLM pass) ────────────────────────────────────────
             let (cleaned, cleanup_ms) = if current_settings.cleanup_enabled {
                 let engine = cleanup::CleanupEngine::new(
@@ -480,17 +510,17 @@ mod macos_pipeline {
                 );
                 let cleanup_start = std::time::Instant::now();
                 let cleaned = engine
-                    .clean(&transcript, tone)
+                    .clean(&dict_applied, tone, glossary.as_deref())
                     .unwrap_or_else(|e| {
-                        log::warn!("[cleanup] error ({}); using raw transcript", e);
-                        transcript.clone()
+                        log::warn!("[cleanup] error ({}); using dict-applied transcript", e);
+                        dict_applied.clone()
                     });
                 let cleanup_ms = cleanup_start.elapsed().as_millis();
                 log::info!("[pipeline] cleanup_ms={cleanup_ms}");
                 (cleaned, cleanup_ms)
             } else {
                 log::debug!("[pipeline] cleanup disabled");
-                (transcript.clone(), 0u128)
+                (dict_applied.clone(), 0u128)
             };
 
             log::info!("[pipeline] cleaned: {cleaned:?}");
@@ -527,6 +557,28 @@ mod macos_pipeline {
                          cleanup_ms={cleanup_ms} inject_ms={inject_ms} method=failed"
                     );
                 }
+            }
+
+            // ── Auto-learn watcher ────────────────────────────────────────
+            // Spawn post-injection clipboard watcher when auto_learn is enabled.
+            // The watcher runs on its own thread and stops when the generation
+            // counter changes (next hotkey press) or after 30 s.
+            if current_settings.auto_learn && !cleaned.is_empty() {
+                let text_injected = cleaned.clone();
+                let current_gen = self.generation.load(Ordering::Relaxed);
+                let gen_arc = Arc::clone(&self.generation);
+                let app_clone = self.app.clone();
+                std::thread::Builder::new()
+                    .name("flowlocal-autolearn".into())
+                    .spawn(move || {
+                        dictionary::auto_learn_watch(
+                            app_clone,
+                            text_injected,
+                            gen_arc,
+                            current_gen,
+                        );
+                    })
+                    .ok();
             }
 
             self.back_to_idle();

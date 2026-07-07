@@ -30,6 +30,8 @@ unicode-segmentation = "1"
 # reqwest blocking client for Ollama LLM cleanup (cleanup.rs).
 # blocking feature uses an internal tokio runtime; no explicit tokio dep needed.
 reqwest = { version = "0.12", features = ["blocking", "json"] }
+# rusqlite: SQLite bindings for the personal dictionary (bundled = statically links libsqlite3).
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 # hound: read WAV files in unit tests (real transcription test in stt.rs).

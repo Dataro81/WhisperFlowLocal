@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod cleanup;
 pub mod context;
+pub mod dictionary;
 pub mod hotkey;
 #[cfg(target_os = "macos")]
 pub mod inject;
@@ -206,6 +207,38 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // ---- Initialise personal dictionary DB ----
+            {
+                let db_path = dirs::data_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("FlowLocal")
+                    .join("dictionary.sqlite3");
+                match dictionary::DictionaryState::open(&db_path) {
+                    Ok(state) => {
+                        log::info!("[dictionary] DB opened at {}", db_path.display());
+                        app.manage(state);
+                    }
+                    Err(e) => {
+                        log::error!("[dictionary] failed to open DB ({e}); using in-memory fallback");
+                        // In-memory fallback so the rest of the app still works.
+                        let conn = rusqlite::Connection::open_in_memory()
+                            .expect("in-memory SQLite must always work");
+                        conn.execute_batch(
+                            "CREATE TABLE IF NOT EXISTS entries (
+                                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                                wrong      TEXT    NOT NULL,
+                                right      TEXT    NOT NULL,
+                                enabled    INTEGER NOT NULL DEFAULT 1,
+                                created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+                                source     TEXT    NOT NULL DEFAULT 'manual'
+                            );",
+                        )
+                        .ok();
+                        app.manage(dictionary::DictionaryState(std::sync::Mutex::new(conn)));
+                    }
+                }
+            }
+
             // ---- Initialise STT managed states ----
             // Final transcription engine (large-v3-turbo or user-configured model).
             app.manage(stt::SttState::new());
@@ -376,6 +409,10 @@ pub fn run() {
             permissions::open_permission_settings,
             permissions::request_microphone_permission,
             cleanup::test_ollama_connection,
+            dictionary::dictionary_list,
+            dictionary::dictionary_add,
+            dictionary::dictionary_update,
+            dictionary::dictionary_delete,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FlowLocal")

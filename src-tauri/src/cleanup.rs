@@ -117,7 +117,16 @@ impl CleanupEngine {
     ///   [`crate::context::tone_prompt`]; when `Some` it is appended to the
     ///   system prompt to guide register.  `None` (e.g., `AppCategory::Other`)
     ///   leaves the system prompt unchanged.
-    pub fn clean(&self, transcript: &str, tone: Option<&str>) -> Result<String, String> {
+    /// * `glossary` is a "Spell these terms exactly: …" section built from the
+    ///   personal dictionary's enabled `right` values (capped at 50 terms via
+    ///   [`crate::dictionary::build_glossary`]); when `Some` it is appended
+    ///   after the tone section.  `None` leaves the system prompt unchanged.
+    pub fn clean(
+        &self,
+        transcript: &str,
+        tone: Option<&str>,
+        glossary: Option<&str>,
+    ) -> Result<String, String> {
         // ── Length gate ───────────────────────────────────────────────────────
         if transcript.chars().count() <= REFINE_MIN_CHARS {
             log::debug!(
@@ -126,14 +135,20 @@ impl CleanupEngine {
             return Ok(transcript.to_string());
         }
 
-        // ── Build system prompt (base + optional tone section) ────────────────
-        // The tone string already contains the "Tone for this app:" header.
-        let effective_system_prompt: String = match tone {
-            Some(t) => {
-                log::debug!("[cleanup] appending tone section to system prompt");
-                format!("{}\n\n{}", self.system_prompt, t)
+        // ── Build system prompt (base + optional tone + optional glossary) ────
+        let effective_system_prompt: String = {
+            let mut prompt = match tone {
+                Some(t) => {
+                    log::debug!("[cleanup] appending tone section to system prompt");
+                    format!("{}\n\n{}", self.system_prompt, t)
+                }
+                None => self.system_prompt.clone(),
+            };
+            if let Some(g) = glossary {
+                log::debug!("[cleanup] appending glossary section to system prompt");
+                prompt.push_str(&format!("\n\n{g}"));
             }
-            None => self.system_prompt.clone(),
+            prompt
         };
 
         // ── Build request ─────────────────────────────────────────────────────
@@ -545,7 +560,7 @@ mod tests {
             "gemma3:4b",
             None,
         );
-        let result = engine.clean(&text, None).unwrap();
+        let result = engine.clean(&text, None, None).unwrap();
         assert_eq!(result, text, "≤50 chars must be returned unchanged");
     }
 
@@ -559,7 +574,7 @@ mod tests {
             None,
         );
         // Falls back to raw because of connection failure
-        let result = engine.clean(&text, None).unwrap();
+        let result = engine.clean(&text, None, None).unwrap();
         assert_eq!(result, text, "connection failure must return raw transcript");
     }
 
@@ -615,7 +630,7 @@ mod tests {
             "gemma3:4b",
             None,
         );
-        let result = engine.clean(text, None).unwrap();
+        let result = engine.clean(text, None, None).unwrap();
         assert_eq!(result, text, "on failure, raw transcript must be returned");
     }
 
@@ -652,7 +667,7 @@ mod tests {
         );
         // We use a tone string matching what context::tone_prompt returns.
         let tone = "Tone for this app: Email. Use complete sentences.";
-        let result = engine.clean(&input, Some(tone)).unwrap();
+        let result = engine.clean(&input, Some(tone), None).unwrap();
         assert_eq!(result, "Output with tone.");
         let _ = handle.join();
     }
@@ -672,7 +687,7 @@ mod tests {
             "gemma3:4b",
             None,
         );
-        let result = engine.clean(&input, None).unwrap();
+        let result = engine.clean(&input, None, None).unwrap();
         assert_eq!(result, "Cleaned output.");
         let _ = handle.join();
 
@@ -714,7 +729,7 @@ mod tests {
         let tone = "Tone for this app: Code. Lean verbatim.";
         // Call with tone — will fail at HTTP but that's fine (fallback = raw).
         let long_text = "a".repeat(60);
-        let _ = engine.clean(&long_text, Some(tone));
+        let _ = engine.clean(&long_text, Some(tone), None);
         // The stored system_prompt must still be the original DEFAULT_SYSTEM_PROMPT.
         assert_eq!(
             engine.system_prompt,
@@ -737,7 +752,7 @@ mod tests {
             "gemma3:4b",
             None,
         );
-        let result = engine.clean(&input, None).unwrap();
+        let result = engine.clean(&input, None, None).unwrap();
         assert_eq!(result, "Cleaned output from mock.");
         let _ = handle.join();
     }
@@ -754,7 +769,7 @@ mod tests {
             "gemma3:4b",
             None,
         );
-        let result = engine.clean(&input, None).unwrap();
+        let result = engine.clean(&input, None, None).unwrap();
         assert_eq!(result, "Stripped result.");
         let _ = handle.join();
     }
@@ -772,7 +787,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let result = engine
-            .clean(transcript, None)
+            .clean(transcript, None, None)
             .expect("clean() must not error");
         let elapsed_ms = start.elapsed().as_millis();
 
