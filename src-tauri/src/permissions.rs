@@ -23,8 +23,10 @@
 //!
 //! For **requesting** microphone access, we delegate to the plugin's
 //! `request_microphone_permission()` which issues the real TCC prompt.
-//! Accessibility and Input Monitoring cannot be prompted programmatically
-//! (or prompt only fires once); we deep-link to System Settings instead.
+//! Accessibility uses `AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt:true})`
+//! which prompts AND auto-lists the binary. Input Monitoring uses
+//! `IOHIDRequestAccess(1)` which does the same. Both have System Settings
+//! deep-links as fallback.
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +45,12 @@ extern "C" {}
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    /// Prompt for Accessibility trust and/or return current trust state.
+    /// Pass a dict with `kAXTrustedCheckOptionPrompt = kCFBooleanTrue` to trigger
+    /// the TCC dialog and auto-add the binary to the Accessibility list.
+    fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+    /// CFStringRef constant from ApplicationServices — key for the option dict.
+    static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
 }
 
 fn ax_is_trusted() -> bool {
@@ -66,6 +74,9 @@ fn ax_is_trusted() -> bool {
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
     fn IOHIDCheckAccess(request: u32) -> u32;
+    /// Prompt for Input Monitoring access and auto-add the binary to the list.
+    /// `request = 1` is `kIOHIDRequestTypeListenEvent`.
+    fn IOHIDRequestAccess(request: u32) -> bool;
 }
 
 fn check_input_monitoring() -> bool {
@@ -77,6 +88,37 @@ fn check_input_monitoring() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         true
+    }
+}
+
+// ── CoreFoundation (CFDictionary construction for AXIsProcessTrustedWithOptions) ──
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+    fn CFDictionaryCreate(
+        allocator: *const std::ffi::c_void,
+        keys: *const *const std::ffi::c_void,
+        values: *const *const std::ffi::c_void,
+        num_values: isize,
+        key_callbacks: *const std::ffi::c_void,
+        value_callbacks: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    static kCFBooleanTrue: *const std::ffi::c_void;
+}
+
+/// RAII guard that calls CFRelease on drop — prevents CF object leaks.
+/// Same pattern as inject.rs; private to this module.
+#[cfg(target_os = "macos")]
+struct CfGuard(*const std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for CfGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) }
+        }
     }
 }
 
@@ -189,13 +231,75 @@ pub fn open_permission_settings(kind: PermissionKind) -> Result<(), String> {
 /// which calls `[AVCaptureDevice requestAccessForMediaType:@"soun" completionHandler:]`.
 /// The TCC dialog is modal; the command returns once it is dismissed.
 /// Re-query `get_permissions` after this call to read the updated status.
-///
-/// Note: Accessibility and Input Monitoring cannot be granted via a programmatic
-/// prompt (TCC only allows prompting once; subsequent calls are no-ops).
-/// Those permissions use the System Settings deep-link (`open_permission_settings`).
 #[tauri::command]
 pub async fn request_microphone_permission() -> Result<(), String> {
     tauri_plugin_macos_permissions::request_microphone_permission().await
+}
+
+/// Trigger the macOS Accessibility TCC prompt and auto-add the binary to the list.
+///
+/// Calls `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: kCFBooleanTrue })`.
+/// macOS shows a grant dialog (or opens the Accessibility pane if already prompted).
+/// The binary is added to the Accessibility list automatically by this call, so the user
+/// does not need to click + manually.
+///
+/// Re-query `get_permissions` after this call — the 1 s poll in the onboarding UI does
+/// this automatically.
+#[tauri::command]
+pub async fn request_accessibility_permission() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+        unsafe {
+            let keys: [*const c_void; 1] = [kAXTrustedCheckOptionPrompt];
+            let values: [*const c_void; 1] = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(), // kCFAllocatorDefault
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                std::ptr::null(), // no retain/release callbacks — keys/values are static constants
+                std::ptr::null(),
+            );
+            if !dict.is_null() {
+                let _guard = CfGuard(dict);
+                AXIsProcessTrustedWithOptions(dict);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Trigger the macOS Input Monitoring TCC prompt and auto-add the binary to the list.
+///
+/// Calls `IOHIDRequestAccess(kIOHIDRequestTypeListenEvent = 1)`.
+/// macOS shows a grant dialog (or opens the Input Monitoring pane if already prompted).
+/// The binary is added to the Input Monitoring list automatically by this call.
+///
+/// Re-query `get_permissions` after this call — the 1 s poll in the onboarding UI does
+/// this automatically.
+#[tauri::command]
+pub async fn request_input_monitoring_permission() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe {
+            // kIOHIDRequestTypeListenEvent = 1
+            IOHIDRequestAccess(1);
+        }
+    }
+    Ok(())
+}
+
+/// Return the path of the running binary.
+///
+/// On a `tauri dev` (unbundled) build this resolves to the debug binary, e.g.
+/// `…/src-tauri/target/debug/flowlocal`. The frontend uses this to display the
+/// manual-add hint (⌘⇧G path) when the binary is not yet listed in System Settings.
+#[tauri::command]
+pub fn get_app_binary_path() -> Result<String, String> {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .map_err(|e| format!("current_exe failed: {e}"))
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
