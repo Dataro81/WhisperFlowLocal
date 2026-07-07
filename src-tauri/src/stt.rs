@@ -230,12 +230,16 @@ impl SttState {
 
         // ── Take engine out before inference ──────────────────────────────────
         // Releasing the mutex while Metal runs prevents blocking other threads.
-        // While the engine is `None`, concurrent callers will attempt a reload
-        // (harmless in v1's single-hotkey-handler topology).
+        // NOTE: The engine can be unloaded by unload() between the first and second
+        // lock acquisitions (e.g., during shutdown on RunEvent::Exit). If this occurs,
+        // take() returns None; we return Err rather than panic so the caller can log
+        // and gracefully exit.
         let engine = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.engine.take().expect("engine was just loaded above")
+            guard.engine.take()
         };
+        let engine = engine
+            .ok_or_else(|| anyhow!("STT engine was unloaded during shutdown"))?;
 
         let start = Instant::now();
         let result = engine.transcribe(pcm);
