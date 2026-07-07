@@ -65,6 +65,7 @@ export default function App() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editWrong, setEditWrong] = useState("");
   const [editRight, setEditRight] = useState("");
+  const [editError, setEditError] = useState("");
 
   // Load settings on mount.
   useEffect(() => {
@@ -180,9 +181,11 @@ export default function App() {
     setEditingId(entry.id);
     setEditWrong(entry.wrong);
     setEditRight(entry.right);
+    setEditError("");
   }
 
   async function handleSaveEdit(id: number) {
+    setEditError("");
     try {
       await invoke("dictionary_update", {
         id,
@@ -193,7 +196,7 @@ export default function App() {
       setEditingId(null);
       loadEntries();
     } catch (e) {
-      console.error("Failed to save edit:", e);
+      setEditError(String(e));
     }
   }
 
@@ -249,6 +252,9 @@ export default function App() {
               style={styles.input}
               placeholder="right_cmd"
             />
+            <span style={styles.fieldHint}>
+              Applies immediately when saved — requires Input Monitoring permission.
+            </span>
           </label>
 
           {/* STT model path */}
@@ -384,7 +390,10 @@ export default function App() {
             <button type="submit" style={styles.addBtn}>Add</button>
           </form>
           {addError && (
-            <span style={{ ...styles.statusMsg, color: "#ff3b30" }}>{addError}</span>
+            <span style={{ ...styles.statusMsg, color: "#ff3b30", fontSize: 12 }}>{addError}</span>
+          )}
+          {editError && (
+            <span style={{ ...styles.statusMsg, color: "#ff3b30", fontSize: 12 }}>{editError}</span>
           )}
 
           {/* Active / manual entries */}
@@ -641,6 +650,12 @@ const styles = {
   statusMsg: {
     fontSize: 13,
     fontWeight: 500,
+  },
+  fieldHint: {
+    fontSize: 11,
+    color: "#8e8e93",
+    marginTop: 2,
+    fontWeight: 400,
   },
   // Dictionary styles
   addRow: {

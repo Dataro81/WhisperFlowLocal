@@ -208,7 +208,18 @@ mod macos_pipeline {
                 .name("flowlocal-partial-tick".into())
                 .spawn(move || {
                     loop {
-                        std::thread::sleep(std::time::Duration::from_millis(1_000));
+                        // Sleep in 50 ms slices so stop_flag is checked promptly.
+                        // The effective tick cadence remains ~1 s between inferences.
+                        // Join latency after stop_flag.store(true) is ≤ 50 ms
+                        // (was avg ~500 ms / worst ~1 s with the previous 1 s sleep).
+                        let mut slept_ms = 0u64;
+                        while slept_ms < 1_000 {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            slept_ms += 50;
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
 
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -262,9 +273,12 @@ mod macos_pipeline {
 
         /// Signals the tick thread to stop and joins it. After this returns, no partial
         /// inference is in flight on the Metal device. Safe to start final STT.
+        /// Join latency is ≤ 50 ms (the slice size of the sliced sleep loop).
         fn stop(self) {
             self.stop_flag.store(true, Ordering::Relaxed);
-            let _ = self.thread.join();
+            if let Err(e) = self.thread.join() {
+                log::warn!("[partial] ticker thread join error: {e:?}");
+            }
         }
     }
 
@@ -357,6 +371,11 @@ mod macos_pipeline {
 
             let _ = set_tray_state(&self.app, TrayState::Recording);
             emit_state(&self.app, "recording");
+
+            // Clear any stale text from the previous dictation before showing
+            // the overlay.  The overlay window exists but is hidden; it receives
+            // events regardless of visibility, so this lands before w.show().
+            emit_partial(&self.app, "");
 
             // Show overlay window.
             if let Some(w) = self.app.get_webview_window("overlay") {
