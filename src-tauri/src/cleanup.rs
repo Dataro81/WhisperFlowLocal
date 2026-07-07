@@ -349,6 +349,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
 
     // ── Mock HTTP server ──────────────────────────────────────────────────────
 
@@ -431,6 +432,96 @@ mod tests {
         });
 
         (port, handle)
+    }
+
+    /// Like `mock_ollama_server`, but also captures the request body.
+    /// Returns `(port, join_handle, captured_body)` where `captured_body` is
+    /// an `Arc<Mutex<Option<String>>>` that will be filled with the request JSON.
+    fn mock_ollama_server_capturing_request(
+        response_json: &str,
+    ) -> (u16, std::thread::JoinHandle<()>, Arc<Mutex<Option<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let captured_body = Arc::new(Mutex::new(None));
+        let captured_body_clone = Arc::clone(&captured_body);
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            response_json.len(),
+            response_json
+        );
+
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+
+            // ── Read headers ──────────────────────────────────────────────
+            let mut raw = Vec::<u8>::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length: usize = 0;
+
+            'read_headers: loop {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+
+                // Search for \r\n\r\n
+                for i in 0..raw.len().saturating_sub(3) {
+                    if raw[i..i + 4] == *b"\r\n\r\n" {
+                        let headers = std::str::from_utf8(&raw[..i]).unwrap_or("");
+                        for line in headers.lines() {
+                            let l = line.to_lowercase();
+                            if l.starts_with("content-length:") {
+                                content_length = l
+                                    .split(':')
+                                    .nth(1)
+                                    .unwrap_or("0")
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or(0);
+                            }
+                        }
+                        header_end = Some(i + 4);
+                        break 'read_headers;
+                    }
+                }
+            }
+
+            let header_end = match header_end {
+                Some(e) => e,
+                None => return, // malformed request
+            };
+
+            // ── Capture body ──────────────────────────────────────────────
+            let mut body = raw[header_end..].to_vec();
+            let already_read = body.len();
+            let mut remaining = content_length.saturating_sub(already_read);
+            while remaining > 0 {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                body.extend_from_slice(&buf[..n]);
+                remaining = remaining.saturating_sub(n);
+            }
+
+            if let Ok(body_str) = std::str::from_utf8(&body) {
+                let _ = captured_body_clone.lock().map(|mut guard| {
+                    *guard = Some(body_str.to_string());
+                });
+            }
+
+            // ── Send response ─────────────────────────────────────────────
+            let _ = stream.write_all(http_resp.as_bytes());
+        });
+
+        (port, handle, captured_body)
     }
 
     /// Return a port that will immediately refuse connections (no listener).
@@ -568,18 +659,43 @@ mod tests {
 
     /// When tone is None (AppCategory::Other), the Ollama request must still
     /// succeed and the system prompt must NOT contain a tone section.
+    /// This is a mock-server round-trip test that verifies the actual request.
     #[test]
     fn no_tone_section_when_tone_is_none() {
-        // Verify via a short transcript that stays below the gate (no Ollama call).
-        let short = "a".repeat(10);
-        let engine = CleanupEngine::new("http://127.0.0.1:1", "gemma3:4b", None);
-        // Returns raw unchanged; no "Tone for this app:" in any path.
-        let result = engine.clean(&short, None).unwrap();
-        assert_eq!(result, short, "short transcript must be returned unchanged");
-        // Also verify the stored system_prompt has no tone section.
+        // 60 chars — exceeds the gate so Ollama is called.
+        let input = "a".repeat(60);
+        let (port, handle, captured_body) =
+            mock_ollama_server_capturing_request(r#"{"response":"Cleaned output."}"#);
+
+        let engine = CleanupEngine::new(
+            &format!("http://127.0.0.1:{port}"),
+            "gemma3:4b",
+            None,
+        );
+        let result = engine.clean(&input, None).unwrap();
+        assert_eq!(result, "Cleaned output.");
+        let _ = handle.join();
+
+        // Extract and verify the captured request body.
+        let body_guard = captured_body.lock().unwrap();
+        let body_json = body_guard
+            .as_ref()
+            .expect("mock server should have captured request body");
+        let parsed: serde_json::Value = serde_json::from_str(body_json)
+            .expect("request body must be valid JSON");
+        let system_prompt = parsed["system"]
+            .as_str()
+            .expect("request must have 'system' field");
+
+        // Verify the system prompt equals DEFAULT_SYSTEM_PROMPT (no tone section).
+        assert_eq!(
+            system_prompt, DEFAULT_SYSTEM_PROMPT,
+            "system prompt must equal DEFAULT_SYSTEM_PROMPT when tone is None"
+        );
+        // Double-check there's no "Tone for this app:" in the request.
         assert!(
-            !engine.system_prompt.contains("Tone for this app:"),
-            "base system_prompt must not contain tone section"
+            !system_prompt.contains("Tone for this app:"),
+            "system prompt must not contain 'Tone for this app:' when tone is None"
         );
     }
 

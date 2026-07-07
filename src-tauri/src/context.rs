@@ -209,6 +209,7 @@ pub fn tone_prompt(category: AppCategory) -> Option<&'static str> {
             "Tone for this app: Code editor or terminal. \
              Lean verbatim: do not reformat identifiers or technical terms. \
              Use straight ASCII quotes only — no smart or curly quotes. \
+             Do not convert spoken sequences into formatted lists. \
              Preserve all technical vocabulary exactly as spoken.",
         ),
     }
