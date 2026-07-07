@@ -78,16 +78,17 @@ impl DictionaryState {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS entries (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                wrong      TEXT    NOT NULL,
-                right      TEXT    NOT NULL,
-                enabled    INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT    NOT NULL DEFAULT (datetime('now')),
-                source     TEXT    NOT NULL DEFAULT 'manual'
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS ux_learned_wrong
-                ON entries(LOWER(wrong)) WHERE source = 'learned';",
+            "PRAGMA user_version = 1;
+             CREATE TABLE IF NOT EXISTS entries (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 wrong      TEXT    NOT NULL,
+                 right      TEXT    NOT NULL,
+                 enabled    INTEGER NOT NULL DEFAULT 1,
+                 created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+                 source     TEXT    NOT NULL DEFAULT 'manual'
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS ux_learned_wrong
+                 ON entries(LOWER(wrong)) WHERE source = 'learned';",
         )?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -121,6 +122,16 @@ impl DictionaryState {
 /// `entries` is a slice of `(wrong, right)` pairs; all enabled entries should
 /// be passed.  Entries are applied in order; a word can only be substituted
 /// once per pass (whichever entry matches first wins).
+///
+/// Multi-word `wrong` values (containing whitespace) are never stored by
+/// [`dictionary_add`] or [`dictionary_update`] (both validate and reject
+/// whitespace in `wrong`), so the whole-word tokeniser will never match them —
+/// they would silently never fire.  The add/update commands enforce this
+/// constraint at the API boundary so the contract is upheld here.
+///
+/// When two `learned` entries share the same `wrong` (case-insensitive), the
+/// unique index `ux_learned_wrong` ensures only the **first** insert survives
+/// (lowest `id`).  This makes duplicate-wrong resolution deterministic by id.
 ///
 /// # Case preservation
 ///
@@ -294,9 +305,20 @@ pub fn auto_learn_watch(
     // Capture baseline immediately (clipboard has already been restored to the
     // pre-injection content by the time insert_text returns and we are spawned).
     // Any poll that matches this value is the restored clipboard — not a user copy.
-    let baseline = Clipboard::new()
-        .and_then(|mut cb| cb.get_text())
-        .unwrap_or_default();
+    //
+    // On read failure (e.g. clipboard daemon unavailable), warn and return early
+    // rather than watching against "" which would produce false suggestions for
+    // any clipboard content that happens to differ from the injected text by one word.
+    let baseline = match Clipboard::new().and_then(|mut cb| cb.get_text()) {
+        Ok(text) => text,
+        Err(e) => {
+            log::warn!(
+                "[autolearn] failed to read clipboard baseline ({e}); \
+                 skipping auto-learn for this session"
+            );
+            return;
+        }
+    };
     log::debug!("[autolearn] baseline clipboard: {:?}", &baseline);
 
     // Allow the target app time to observe and finish using the clipboard
@@ -413,6 +435,9 @@ pub fn dictionary_list(
 
 /// Add a new dictionary entry. `source` defaults to `"manual"`.
 /// Manual entries are enabled immediately; learned entries start disabled.
+///
+/// Returns `Err` when `wrong` contains whitespace — multi-word wrong values
+/// would silently never match the whole-word substitution engine.
 #[tauri::command]
 pub fn dictionary_add(
     state: tauri::State<DictionaryState>,
@@ -420,6 +445,14 @@ pub fn dictionary_add(
     right: String,
     source: Option<String>,
 ) -> Result<DictionaryEntry, String> {
+    if wrong.contains(char::is_whitespace) {
+        return Err(format!(
+            "'wrong' must be a single word with no whitespace (got: {:?}). \
+             Multi-word values never match the substitution engine.",
+            wrong
+        ));
+    }
+
     let source = source.unwrap_or_else(|| "manual".to_string());
     let enabled: i64 = if source == "learned" { 0 } else { 1 };
 
@@ -450,6 +483,8 @@ pub fn dictionary_add(
 }
 
 /// Update an existing entry. Only the supplied `Some(…)` fields are changed.
+///
+/// Returns `Err` when `wrong` contains whitespace — see [`dictionary_add`].
 #[tauri::command]
 pub fn dictionary_update(
     state: tauri::State<DictionaryState>,
@@ -458,6 +493,17 @@ pub fn dictionary_update(
     right: Option<String>,
     enabled: Option<bool>,
 ) -> Result<(), String> {
+    // Validate before acquiring the DB lock.
+    if let Some(ref w) = wrong {
+        if w.contains(char::is_whitespace) {
+            return Err(format!(
+                "'wrong' must be a single word with no whitespace (got: {:?}). \
+                 Multi-word values never match the substitution engine.",
+                w
+            ));
+        }
+    }
+
     let conn = state.0.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(w) = wrong {
         conn.execute(

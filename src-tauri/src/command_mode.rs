@@ -252,6 +252,14 @@ impl CommandEngine {
         instruction: &str,
         selection: Option<&str>,
     ) -> Result<CommandResponse, String> {
+        // Localhost guard — defence-in-depth; primary check is in set_settings.
+        if !crate::cleanup::is_localhost_url(&self.ollama_url) {
+            return Err(format!(
+                "Only localhost Ollama URLs are permitted; got '{}'",
+                self.ollama_url
+            ));
+        }
+
         let prompt = build_prompt(instruction, selection);
         let url = format!("{}/api/generate", self.ollama_url);
         let body = CommandRequest {

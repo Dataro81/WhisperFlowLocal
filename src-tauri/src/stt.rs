@@ -24,6 +24,7 @@
 //! from the Tauri `RunEvent::Exit` handler before the process exits.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -180,6 +181,13 @@ struct SttInner {
 /// Retrieve in handlers via `app_handle.state::<stt::SttState>()`.
 pub struct SttState {
     inner: Mutex<SttInner>,
+    /// Set by `unload()` before the mutex is locked.
+    ///
+    /// Prevents the restore block in `transcribe()` from putting a live
+    /// `WhisperContext` back into the mutex after `unload()` has cleared it,
+    /// which would leave Metal resources alive past the ggml-metal global
+    /// device destructor and cause a SIGABRT on exit.
+    shutdown: AtomicBool,
 }
 
 impl SttState {
@@ -189,6 +197,7 @@ impl SttState {
                 engine: None,
                 loaded_path: String::new(),
             }),
+            shutdown: AtomicBool::new(false),
         }
     }
 
@@ -248,11 +257,21 @@ impl SttState {
         // ── Restore engine ────────────────────────────────────────────────────
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // Only restore if the model path hasn't changed while we were running;
-            // if it changed, let the old engine drop and reload on the next call.
-            if guard.loaded_path == model_path {
+            if self.shutdown.load(Ordering::Acquire) {
+                // unload() set the shutdown flag (possibly while inference was
+                // running with the engine checked out of the mutex).  Drop the
+                // engine here instead of restoring it; this prevents a live
+                // WhisperContext from outliving the ggml-metal global-device-free
+                // static destructor which would SIGABRT on exit.
+                guard.loaded_path.clear();
+                log::debug!("[stt] post-inference restore skipped (shutdown); engine dropped");
+                // `engine` drops here.
+            } else if guard.loaded_path == model_path {
+                // Normal restore: model path unchanged, put engine back.
                 guard.engine = Some(engine);
             }
+            // If loaded_path changed (settings update), let the old engine drop
+            // and reload on the next transcribe() call.
         }
 
         // ── Log result ────────────────────────────────────────────────────────
@@ -276,8 +295,17 @@ impl SttState {
     /// **Must be called before process exit** to prevent the ggml-metal global
     /// Metal-device-free SIGABRT (Handy reference §A.5, §A.11).  Register in
     /// the Tauri `RunEvent::Exit` handler.
+    ///
+    /// Sets the `shutdown` flag BEFORE acquiring the mutex so that any concurrent
+    /// `transcribe()` call that already holds the engine (checked out of the mutex)
+    /// will drop it in the restore block instead of putting it back.
     pub fn unload(&self) {
+        // Set the shutdown flag before locking.  A concurrent transcribe() that
+        // has already taken the engine out of the mutex will see this flag in its
+        // restore block and drop the engine instead of restoring it.
+        self.shutdown.store(true, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.loaded_path.clear();
         if guard.engine.take().is_some() {
             log::info!("[stt] engine unloaded (pre-exit)");
         }

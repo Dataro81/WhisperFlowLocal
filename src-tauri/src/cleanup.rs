@@ -44,7 +44,9 @@ rewriting or expanding.
 5. When the input enumerates sequential items (first/second/third, \
 one/two/three, or a spoken list), format them as a numbered or bulleted list \
 with each item on its own line. Include any preamble sentence that introduces \
-the list — do NOT drop it.
+the list — do NOT drop it.\n\
+   Example — input: \"first do X second do Y third do Z\" \
+→ output: \"1. Do X\\n2. Do Y\\n3. Do Z\"
 6. No meta openers. Never start the output with phrases like \
 \"Here's the cleaned text:\" or \"Cleaned text:\". No code fences. No \
 explanations. Just the cleaned text.
@@ -127,6 +129,17 @@ impl CleanupEngine {
         tone: Option<&str>,
         glossary: Option<&str>,
     ) -> Result<String, String> {
+        // ── Localhost guard ───────────────────────────────────────────────────
+        // The webview must never call arbitrary remote servers.  Non-localhost URLs
+        // are rejected at set_settings save time, but guard here as defence-in-depth.
+        if !is_localhost_url(&self.ollama_url) {
+            log::warn!(
+                "[cleanup] non-localhost URL '{}'; returning raw transcript",
+                self.ollama_url
+            );
+            return Ok(transcript.to_string());
+        }
+
         // ── Length gate ───────────────────────────────────────────────────────
         if transcript.chars().count() <= REFINE_MIN_CHARS {
             log::debug!(
@@ -347,14 +360,22 @@ pub fn test_ollama_connection(app: tauri::AppHandle) -> Result<String, String> {
     Ok(format!("Connected — Ollama {version}"))
 }
 
-/// Returns `true` for `http://localhost:…` and `http://127.0.0.1:…` URLs.
-fn is_localhost_url(url: &str) -> bool {
+/// Returns `true` for URLs that resolve to localhost only.
+///
+/// Accepted forms: `http://localhost`, `http://localhost:PORT`,
+/// `http://127.0.0.1`, `http://127.0.0.1:PORT`,
+/// `http://[::1]`, `http://[::1]:PORT`.
+///
+/// Case-insensitive.  Only the `http://` scheme is accepted; `https://` is
+/// intentionally excluded because local Ollama deployments do not use TLS.
+pub(crate) fn is_localhost_url(url: &str) -> bool {
     let lower = url.to_lowercase();
     lower.starts_with("http://localhost:")
         || lower.starts_with("http://127.0.0.1:")
         || lower.starts_with("http://[::1]:")
         || lower == "http://localhost"
         || lower == "http://127.0.0.1"
+        || lower == "http://[::1]"
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -365,6 +386,66 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    // ── is_localhost_url acceptance matrix ───────────────────────────────────
+
+    #[test]
+    fn localhost_accepts_localhost_with_port() {
+        assert!(is_localhost_url("http://localhost:11434"));
+    }
+
+    #[test]
+    fn localhost_accepts_localhost_bare() {
+        assert!(is_localhost_url("http://localhost"));
+    }
+
+    #[test]
+    fn localhost_accepts_127_with_port() {
+        assert!(is_localhost_url("http://127.0.0.1:11434"));
+    }
+
+    #[test]
+    fn localhost_accepts_127_bare() {
+        assert!(is_localhost_url("http://127.0.0.1"));
+    }
+
+    #[test]
+    fn localhost_accepts_ipv6_loopback_with_port() {
+        assert!(is_localhost_url("http://[::1]:11434"));
+    }
+
+    #[test]
+    fn localhost_accepts_ipv6_loopback_bare() {
+        // Regression: previously missing, added as part of I1 fix.
+        assert!(is_localhost_url("http://[::1]"));
+    }
+
+    #[test]
+    fn localhost_accepts_mixed_case() {
+        assert!(is_localhost_url("HTTP://LOCALHOST:11434"));
+        assert!(is_localhost_url("http://LocalHost:1234"));
+    }
+
+    #[test]
+    fn localhost_rejects_lan_ip() {
+        assert!(!is_localhost_url("http://192.168.1.100:11434"));
+    }
+
+    #[test]
+    fn localhost_rejects_remote_domain() {
+        assert!(!is_localhost_url("https://api.ollama.com"));
+    }
+
+    #[test]
+    fn localhost_rejects_empty() {
+        assert!(!is_localhost_url(""));
+    }
+
+    #[test]
+    fn localhost_rejects_localhost_with_https() {
+        // https is not accepted — local Ollama uses plain http.
+        assert!(!is_localhost_url("https://localhost:11434"));
+    }
 
     // ── Mock HTTP server ──────────────────────────────────────────────────────
 

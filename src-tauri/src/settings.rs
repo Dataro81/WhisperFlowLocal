@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use tauri::Manager;
 
 // ---- Default value functions ----
 
@@ -167,7 +168,15 @@ pub fn load_from(path: &Path) -> Settings {
         Ok(b) => b,
         Err(_) => return Settings::default(),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!(
+                "[settings] corrupt or unreadable settings.json ({e}); using defaults"
+            );
+            Settings::default()
+        }
+    }
 }
 
 /// Serialize `settings` to `path`, creating parent directories as needed.
@@ -202,10 +211,64 @@ pub fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
 }
 
 /// Persist updated settings.
+///
+/// Validates `ollama_url` (must be a localhost URL) and, when the hotkey string
+/// changes, immediately rebinds the CGEventTap via [`crate::HotkeyState`].
 #[tauri::command]
 pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+    // ── Localhost validation ──────────────────────────────────────────────────
+    // Reject non-localhost Ollama URLs — the webview must not call arbitrary
+    // remote servers.  This is the primary enforcement point; CleanupEngine and
+    // CommandEngine add defence-in-depth guards at call time.
+    if !crate::cleanup::is_localhost_url(&settings.ollama_url) {
+        return Err(format!(
+            "Only localhost Ollama URLs are supported (got '{}').  \
+             Use http://localhost:11434 or http://127.0.0.1:11434.",
+            settings.ollama_url
+        ));
+    }
+
     let path = app_settings_path(&app)?;
-    save_to(&path, &settings).map_err(|e| e.to_string())
+
+    // ── Hotkey rebind ─────────────────────────────────────────────────────────
+    // If the hotkey string changed, rebind the CGEventTap immediately so the
+    // user doesn't have to restart the app.  The not-yet-initialized case
+    // (permissions not yet granted) is handled gracefully: the new hotkey will
+    // be used when try_start_hotkey fires.
+    let old_hotkey = load_from(&path).hotkey;
+    let new_hotkey = settings.hotkey.clone();
+
+    save_to(&path, &settings).map_err(|e| e.to_string())?;
+
+    if old_hotkey != new_hotkey {
+        let hm_state = app.state::<crate::HotkeyState>();
+        let guard = hm_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(manager) => {
+                if let Err(e) = manager.rebind(&new_hotkey) {
+                    log::warn!(
+                        "[settings] hotkey rebind failed ({e}); \
+                         new hotkey '{}' will apply on restart",
+                        new_hotkey
+                    );
+                    // Don't fail the save — the setting is persisted and applies on restart.
+                } else {
+                    log::info!("[settings] hotkey rebound to '{}' immediately", new_hotkey);
+                }
+            }
+            None => {
+                // Hotkey manager not yet started (Input Monitoring not yet granted).
+                // New hotkey will be used when try_start_hotkey succeeds.
+                log::debug!(
+                    "[settings] hotkey manager not yet running; \
+                     '{}' will apply when Input Monitoring is granted",
+                    new_hotkey
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // ---- Unit tests ----
