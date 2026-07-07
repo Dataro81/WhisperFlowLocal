@@ -153,6 +153,15 @@ mod macos_pipeline {
 
     // ── Partial tick ──────────────────────────────────────────────────────────
 
+    /// RAII guard: clears `busy` on drop so a panic in the tick body
+    /// cannot permanently poison the busy flag.
+    struct BusyClearGuard(Arc<AtomicBool>);
+    impl Drop for BusyClearGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     /// Manages the background partial-STT tick loop for one recording session.
     ///
     /// Spawned on `on_press_start` (when `partials_enabled`), stopped on
@@ -160,8 +169,7 @@ mod macos_pipeline {
     /// inference finishes naturally but its result is discarded.
     struct PartialTicker {
         stop_flag: Arc<AtomicBool>,
-        // Kept alive so the OS thread is not orphaned.
-        _thread: std::thread::JoinHandle<()>,
+        thread: std::thread::JoinHandle<()>,
     }
 
     impl PartialTicker {
@@ -200,6 +208,9 @@ mod macos_pipeline {
                             continue;
                         }
 
+                        // Drop guard: clears busy on scope exit (normal or panic), preventing flag poisoning.
+                        let _busy_guard = BusyClearGuard(Arc::clone(&busy));
+
                         // Snapshot the accumulating buffer (non-destructive).
                         let pcm = {
                             let guard =
@@ -225,19 +236,20 @@ mod macos_pipeline {
                             }
                         }
 
-                        busy.store(false, Ordering::Release);
+                        if stop.load(Ordering::Relaxed) { break; }
                     }
                     log::debug!("[partial] tick thread exiting");
                 })
                 .expect("spawn partial tick thread");
 
-            PartialTicker { stop_flag, _thread: thread }
+            PartialTicker { stop_flag, thread }
         }
 
-        /// Signal the tick thread to stop.  In-flight inference continues to
-        /// completion but its result is discarded (generation guard via stop_flag).
-        fn stop(&self) {
+        /// Signals the tick thread to stop and joins it. After this returns, no partial
+        /// inference is in flight on the Metal device. Safe to start final STT.
+        fn stop(self) {
             self.stop_flag.store(true, Ordering::Relaxed);
+            let _ = self.thread.join();
         }
     }
 
@@ -316,9 +328,7 @@ mod macos_pipeline {
                 None => return,
             };
 
-            // Stop partial tick immediately — final path must not be delayed.
-            // Any in-flight partial inference finishes in the background; its
-            // result is discarded because the stop_flag is set.
+            // stops ticker and joins thread — ensures no partial inference in flight before final STT
             if let Some(ticker) = self.partial_ticker.take() {
                 ticker.stop();
                 log::debug!("[partial] tick loop stopped on press-end");
