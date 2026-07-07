@@ -262,10 +262,12 @@ impl HotkeyManager {
 
     /// Rebind to a new hotkey string.
     ///
-    /// The old hotkey is unregistered, the state machine is reset to `Idle`,
-    /// and the new hotkey is registered.  Returns `Err` on parse or registration
-    /// failure (the previous binding may be lost — caller should surface the error
-    /// to the user in settings).
+    /// Uses a save-then-swap strategy: the new hotkey is parsed and registered
+    /// first; only on success are the old hotkeys unregistered and the state
+    /// machine reset.  On failure the old binding remains fully live — the
+    /// caller should surface the error to the user in settings.
+    ///
+    /// Rebinding to the same hotkey string is a no-op `Ok(())`.
     pub fn rebind(&self, new_hotkey: &str) -> Result<(), anyhow::Error> {
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), String>>(0);
 
@@ -307,6 +309,10 @@ impl HotkeyManager {
         // Register the initial hotkeys.
         // `hids` = the handy-keys HotkeyId handles (needed for unregistration).
         // `sm`   = state machine using plain u32 IDs (no handy-keys type dependency).
+        // `current_hotkey` = the base Hotkey currently registered; used by
+        //   `do_rebind` to detect same-binding no-ops before attempting
+        //   registration (which handy-keys would reject as a duplicate).
+        let mut current_hotkey = initial_hotkey;
         let (mut d_hid, mut c_hid) =
             match Self::register_hotkeys(&hk_manager, initial_hotkey) {
                 Ok(ids) => ids,
@@ -344,8 +350,14 @@ impl HotkeyManager {
             // Wait up to 10 ms for a command, then loop back to poll events.
             match cmd_rx.recv_timeout(std::time::Duration::from_millis(10)) {
                 Ok(ManagerCmd::Rebind { hotkey_str, reply }) => {
-                    let result =
-                        Self::do_rebind(&hk_manager, &mut sm, &mut d_hid, &mut c_hid, &hotkey_str);
+                    let result = Self::do_rebind(
+                        &hk_manager,
+                        &mut sm,
+                        &mut d_hid,
+                        &mut c_hid,
+                        &mut current_hotkey,
+                        &hotkey_str,
+                    );
                     let _ = reply.send(result);
                 }
                 Ok(ManagerCmd::Shutdown) => {
@@ -414,16 +426,43 @@ impl HotkeyManager {
 
     /// Unregister current hotkeys, register new ones, and reset the state machine.
     ///
-    /// `d_hid` / `c_hid` are updated in place so the caller can unregister again
-    /// on the next rebind.
+    /// **Save-then-swap**: the new hotkeys are registered *before* the old ones
+    /// are unregistered.  If new registration fails (parse error or system
+    /// reject) the old binding is never touched and `Err` is returned — the
+    /// hotkey remains fully live.
+    ///
+    /// **Same-binding no-op**: if the parsed new hotkey is identical to
+    /// `current_hotkey`, the function returns `Ok(())` immediately without
+    /// touching registrations or the state machine.  This avoids a duplicate-
+    /// registration error from handy-keys when the user "rebinds" to the key
+    /// that is already active.
+    ///
+    /// `d_hid` / `c_hid` / `current_hotkey` are updated in place on success so
+    /// the caller can unregister / compare again on the next rebind.
     fn do_rebind(
         mgr: &handy_keys::HotkeyManager,
         sm: &mut PttStateMachine,
         d_hid: &mut handy_keys::HotkeyId,
         c_hid: &mut Option<handy_keys::HotkeyId>,
+        current_hotkey: &mut Hotkey,
         hotkey_str: &str,
     ) -> Result<(), String> {
-        // Unregister old hotkeys (best-effort).
+        // Parse the new hotkey string first — fail early before touching anything.
+        let new_hotkey = parse_settings_hotkey(hotkey_str)?;
+
+        // Same-binding no-op: avoid a duplicate-registration rejection from
+        // handy-keys when the new key is identical to the currently registered one.
+        if new_hotkey.modifiers == current_hotkey.modifiers && new_hotkey.key == current_hotkey.key
+        {
+            log::debug!("[hotkey] rebind to '{}' is a no-op (same binding)", hotkey_str);
+            return Ok(());
+        }
+
+        // Save-then-swap: register NEW hotkeys first.
+        // If this fails the old bindings remain live — we propagate the error.
+        let (new_d_hid, new_c_hid) = Self::register_hotkeys(mgr, new_hotkey)?;
+
+        // New registration succeeded — safe to tear down the old binding.
         let _ = mgr.unregister(*d_hid);
         if let Some(id) = c_hid.take() {
             let _ = mgr.unregister(id);
@@ -432,14 +471,10 @@ impl HotkeyManager {
         // Reset state so any in-flight press doesn't strand us.
         sm.reset();
 
-        // Parse the new hotkey string.
-        let new_hotkey = parse_settings_hotkey(hotkey_str)?;
-
-        // Register the new hotkeys.
-        let (new_d_hid, new_c_hid) = Self::register_hotkeys(mgr, new_hotkey)?;
-
+        // Commit the new state.
         *d_hid = new_d_hid;
         *c_hid = new_c_hid;
+        *current_hotkey = new_hotkey;
 
         sm.dictation_id = new_d_hid.as_u32();
         sm.command_id = new_c_hid.map(|id| id.as_u32());
@@ -649,6 +684,32 @@ mod tests {
         assert_eq!(
             sm.process(&raw(COMMAND_ID, false)),
             Some(HotkeyEvent::PressEnd { mode: HotkeyMode::Command })
+        );
+        assert_eq!(sm.state, PttState::Idle);
+    }
+
+    /// Cross-id release invariant: mode is fixed at press time, not release time.
+    ///
+    /// Scenario: user presses the hotkey bare (DICTATION_ID fires), then holds
+    /// Shift before releasing (so the release event arrives tagged as COMMAND_ID).
+    /// The emitted `PressEnd` must carry `mode: Dictation` — the mode recorded
+    /// when the key was first pressed — not the mode implied by the release event.
+    #[test]
+    fn cross_id_release_carries_press_time_mode() {
+        let mut sm = make_sm();
+
+        // Press bare hotkey → Dictation mode, PressStart.
+        let start = sm.process(&raw(DICTATION_ID, true));
+        assert_eq!(start, Some(HotkeyEvent::PressStart));
+        assert_eq!(sm.state, PttState::Pressed { mode: HotkeyMode::Dictation });
+
+        // Release arrives tagged as COMMAND_ID (user held Shift before lifting).
+        // Mode must be Dictation — fixed at press time, not release time.
+        let end = sm.process(&raw(COMMAND_ID, false));
+        assert_eq!(
+            end,
+            Some(HotkeyEvent::PressEnd { mode: HotkeyMode::Dictation }),
+            "PressEnd mode must reflect press time, not the id of the release event"
         );
         assert_eq!(sm.state, PttState::Idle);
     }
