@@ -411,14 +411,36 @@ mod macos_pipeline {
                     Ok(cap) => {
                         log::info!("[audio] re-enumerated input device");
                         *guard = Some(cap);
-                        self.capture_device = desired_device;
+                        self.capture_device = desired_device.clone();
                     }
                     Err(e) => log::warn!("[audio] enumerate failed: {e}"),
                 }
             }
-            if let Some(cap) = guard.as_mut() {
-                if let Err(e) = cap.start() {
-                    log::error!("[audio] start failed: {e}");
+            // Call start(); if it fails the device may have been unplugged after the
+            // capture was created (the needs_recreate path only fires on device-name
+            // changes, not on physical disconnects).  Drop the dead capture, recreate
+            // once (new() already falls back to system default if preferred is gone),
+            // and retry start() — keeping self.capture_device in sync with the guard.
+            let start_result = guard.as_mut().map(|cap| cap.start());
+            if let Some(Err(e)) = start_result {
+                log::error!("[audio] start failed: {e}; recreating capture to recover from stale device");
+                *guard = None;
+                self.capture_device = None; // keep pair in sync; restores recreate on next press if retry also fails
+                match AudioCapture::new(desired_device.as_deref()) {
+                    Ok(mut new_cap) => {
+                        log::warn!("[audio] capture recreated after start failure; retrying start");
+                        if let Err(e2) = new_cap.start() {
+                            log::error!("[audio] retry start also failed: {e2}; proceeding without audio this press");
+                            // guard is None; on_press_end handles the no-capture case gracefully.
+                        } else {
+                            *guard = Some(new_cap);
+                            self.capture_device = desired_device.clone();
+                        }
+                    }
+                    Err(e2) => {
+                        log::error!("[audio] recreate after start failure also failed: {e2}; proceeding without audio this press");
+                        // guard is None; on_press_end handles the no-capture case gracefully.
+                    }
                 }
             }
             drop(guard);
