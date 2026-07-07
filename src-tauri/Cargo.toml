@@ -1,0 +1,63 @@
+[package]
+name = "flowlocal"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "flowlocal_lib"
+crate-type = ["rlib"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [
+    "tray-icon",
+    "image-png",
+    "macos-private-api",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+dirs = "5"
+log = "0.4"
+cpal = "0.16"
+rubato = "0.16"
+# Pure-Rust; used by inject.rs grapheme-cluster chunking (utf16_chunks).
+unicode-segmentation = "1"
+# reqwest blocking client for Ollama LLM cleanup (cleanup.rs).
+# blocking feature uses an internal tokio runtime; no explicit tokio dep needed.
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+# rusqlite: SQLite bindings for the personal dictionary (bundled = statically links libsqlite3).
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+# hound: read WAV files in unit tests (real transcription test in stt.rs).
+hound = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+handy-keys = "0.2"
+# whisper-rs: Rust bindings for whisper.cpp. The `metal` feature compiles
+# whisper.cpp with Metal GPU support (Apple Silicon).  Default features do NOT
+# include metal — pin this explicitly.
+whisper-rs = { version = "0.16", features = ["metal"] }
+# enigo 0.6: keyboard/mouse automation (Cmd+V synthesis for clipboard paste).
+# Must run on the macOS main thread (TSM assertion otherwise).
+enigo = "0.6"
+# arboard: cross-platform clipboard save/restore for the paste leg.
+arboard = "3"
+# objc2 framework crates for NSWorkspace (frontmost bundle-id lookup, inject.rs I3)
+# and for is-main-thread detection (inject.rs I5).
+# Versions are pinned to those already resolved by handy-keys 0.2 in Cargo.lock.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = "0.3"
+tauri-plugin-macos-permissions = "2.3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
