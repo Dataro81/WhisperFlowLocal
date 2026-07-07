@@ -34,6 +34,10 @@ fn default_ollama_url() -> String {
     "http://localhost:11434".to_string()
 }
 
+fn default_paste_averse_apps() -> Vec<String> {
+    Vec::new()
+}
+
 // ---- Settings struct ----
 
 /// Application settings persisted to
@@ -64,6 +68,12 @@ pub struct Settings {
     #[serde(default = "default_ollama_url")]
     pub ollama_url: String,
 
+    /// Bundle IDs of apps for which clipboard paste is skipped;
+    /// char-by-char CGEvent injection is used instead.
+    /// Default: empty (paste attempted for all apps).
+    #[serde(default = "default_paste_averse_apps")]
+    pub paste_averse_apps: Vec<String>,
+
     /// Unknown/future fields, preserved verbatim on rewrite.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -77,6 +87,7 @@ impl Default for Settings {
             cleanup_enabled: default_cleanup_enabled(),
             ollama_model: default_ollama_model(),
             ollama_url: default_ollama_url(),
+            paste_averse_apps: default_paste_averse_apps(),
             extra: HashMap::new(),
         }
     }
@@ -158,6 +169,7 @@ mod tests {
             cleanup_enabled: false,
             ollama_model: "llama3:8b".to_string(),
             ollama_url: "http://localhost:11435".to_string(),
+            paste_averse_apps: vec![],
             extra: HashMap::new(),
         };
 

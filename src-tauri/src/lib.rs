@@ -1,5 +1,7 @@
 pub mod audio;
 pub mod hotkey;
+#[cfg(target_os = "macos")]
+pub mod inject;
 pub mod settings;
 pub mod stt;
 
@@ -141,10 +143,19 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let capture_ref = Arc::clone(&capture);
 
+            // Track the instant PressStart fires so we can report record_ms.
+            let record_start: Arc<Mutex<Option<std::time::Instant>>> =
+                Arc::new(Mutex::new(None));
+
             match HotkeyManager::start(&hotkey_str, move |event| {
                 match &event {
                     HotkeyEvent::PressStart => {
                         log::info!("[hotkey] press start → Recording");
+
+                        // Timestamp the start of recording for per-stage latency.
+                        *record_start.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(std::time::Instant::now());
+
                         let _ = set_tray_state(&app_handle, TrayState::Recording);
 
                         let mut guard =
@@ -174,6 +185,14 @@ pub fn run() {
                     HotkeyEvent::PressEnd { mode } => {
                         log::info!("[hotkey] press end (mode={:?})", mode);
 
+                        // Measure record_ms = wall-clock from PressStart to PressEnd.
+                        let record_ms = record_start
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(0);
+
                         let mut guard =
                             capture_ref.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -193,24 +212,54 @@ pub fn run() {
                                     // ── STT pipeline ─────────────────────────────────────────
                                     let _ = set_tray_state(&app_handle, TrayState::Processing);
 
-                                    // Read the model path from settings on each call so
-                                    // that a settings change takes effect immediately.
-                                    let model_path = {
+                                    // Read settings once per pipeline run so changes
+                                    // (model path, paste-averse list) take effect immediately.
+                                    let current_settings = {
                                         let p = settings::app_settings_path(&app_handle)
                                             .unwrap_or_else(|_| {
                                                 std::path::PathBuf::from("settings.json")
                                             });
-                                        settings::load_from(&p).stt_model_path
+                                        settings::load_from(&p)
                                     };
 
                                     let stt = app_handle.state::<stt::SttState>();
-                                    match stt.transcribe(&pcm, &model_path) {
+                                    let stt_start = std::time::Instant::now();
+                                    match stt.transcribe(&pcm, &current_settings.stt_model_path) {
                                         Ok(text) if !text.is_empty() => {
+                                            let stt_ms = stt_start.elapsed().as_millis();
                                             log::info!(
                                                 "[pipeline] transcript: {text:?}"
                                             );
-                                            // Task 3.5 (inject.rs) will paste `text`
-                                            // at the cursor here.
+
+                                            // ── Inject ───────────────────────────────────────
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                let inject_start = std::time::Instant::now();
+                                                match inject::insert_text(
+                                                    &text,
+                                                    &app_handle,
+                                                    &current_settings.paste_averse_apps,
+                                                ) {
+                                                    Ok(method) => {
+                                                        let inject_ms =
+                                                            inject_start.elapsed().as_millis();
+                                                        // Phase 1 acceptance measurement:
+                                                        // structured per-stage latency line.
+                                                        log::info!(
+                                                            "[pipeline] \
+                                                             record_ms={record_ms} \
+                                                             stt_ms={stt_ms} \
+                                                             inject_ms={inject_ms} \
+                                                             method={method:?}"
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        log::error!(
+                                                            "[inject] all legs failed: {e}"
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
                                         Ok(_) => {
                                             log::info!(

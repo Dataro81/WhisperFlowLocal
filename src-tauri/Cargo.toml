@@ -36,6 +36,11 @@ handy-keys = "0.2"
 # whisper.cpp with Metal GPU support (Apple Silicon).  Default features do NOT
 # include metal — pin this explicitly.
 whisper-rs = { version = "0.16", features = ["metal"] }
+# enigo 0.6: keyboard/mouse automation (Cmd+V synthesis for clipboard paste).
+# Must run on the macOS main thread (TSM assertion otherwise).
+enigo = "0.6"
+# arboard: cross-platform clipboard save/restore for the paste leg.
+arboard = "3"
 
 [profile.release]
 lto = true
