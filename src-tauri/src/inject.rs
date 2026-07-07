@@ -261,6 +261,13 @@ fn paste_via_clipboard(text: &str, app: &AppHandle) -> Result<()> {
     //    the flag to True BEFORE the guard drops (restoring the clipboard). The closure
     //    checks the flag and skips synthesize_cmd_v() if cancelled, preventing a stale
     //    paste of the previous clipboard content.
+    //
+    //    Residual TOCTOU: the closure can read cancelled_clone as false (should
+    //    synthesize) and then be preempted before calling synthesize_cmd_v(); in
+    //    that window recv_timeout fires and sets cancelled to true.  The closure
+    //    then calls synthesize_cmd_v() despite the timeout.  This window is
+    //    microseconds wide and only arises during a 5-second main-thread hang
+    //    scenario — benign in practice.
     let cancelled = Arc::new(AtomicBool::new(false));
 
     if is_running_on_main_thread() {

@@ -1,14 +1,18 @@
 # FlowLocal
 
-A fully-local, offline push-to-talk dictation tool for macOS — hold RIGHT-⌘, speak, release, and your words appear at the cursor. No cloud. No accounts. Nothing leaves your machine.
+A fully-local push-to-talk dictation tool for macOS — hold RIGHT-⌘, speak, release, and your words appear at the cursor. No cloud. No accounts.
 
 ## What it does
 
-FlowLocal lives in your menu bar. Hold the RIGHT Command key, speak, then release. The app transcribes your voice locally using [whisper.cpp](https://github.com/ggerganov/whisper.cpp) with Apple Silicon Metal acceleration and types the result wherever your cursor sits.
+FlowLocal lives in your menu bar. Hold the RIGHT Command key, speak, then release. The app:
+1. Transcribes your voice locally using [whisper.cpp](https://github.com/ggerganov/whisper.cpp) with Apple Silicon Metal acceleration
+2. Applies an optional Ollama LLM cleanup pass (filler-word removal, punctuation, list formatting)
+3. Types the result wherever your cursor sits
 
 **Hard constraints:**
-- Fully offline — all STT runs on-device via whisper.cpp
-- No telemetry, no network requests, no external services
+- Fully offline STT — all transcription runs on-device via whisper.cpp / Metal
+- No network beyond localhost Ollama (cleanup pass only, optional)
+- No telemetry, no accounts, nothing leaves your machine
 - macOS 14 (Sonoma) or later, Apple Silicon primary
 
 ## Prerequisites
@@ -19,8 +23,17 @@ FlowLocal lives in your menu bar. Hold the RIGHT Command key, speak, then releas
 | Node.js | 18+ | `brew install node` |
 | Tauri CLI | v2 | installed via `package.json` devDependencies |
 | Xcode Command Line Tools | any | `xcode-select --install` |
+| **Ollama** | 0.31+ | `brew install ollama` or [ollama.com](https://ollama.com) |
 
-You also need a Whisper model file (GGUF format). Download one from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/main), for example `ggml-base.en.bin`, and note its path.
+**Whisper model:** Download a whisper.cpp GGML `.bin` file (not GGUF — whisper.cpp uses its own format) from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/tree/main). Recommended: `ggml-large-v3-turbo.bin` for quality, `ggml-base.en.bin` for speed. Note the file path.
+
+**Ollama models:**
+```sh
+ollama pull gemma3:4b              # required — default cleanup model
+ollama pull qwen2.5:7b-instruct   # optional — better list formatting (see Known Limitations)
+```
+
+> **Model-path defaults** are set at compile time to `<repo>/models/*.bin`. These are dev-build-only paths; a packaged/installed build must point Settings → Whisper model path to the actual file location.
 
 ## Development run
 
@@ -31,13 +44,11 @@ npm install
 npm run tauri dev
 ```
 
-On first launch, FlowLocal opens an onboarding window and prompts for the three required permissions (see below). After granting them, the app starts listening for the hotkey automatically — no restart needed.
+On first launch, FlowLocal opens an onboarding window and prompts for the three required permissions. After granting them, the app starts listening for the hotkey automatically — no restart needed.
 
-Set your model path via the Settings window (tray menu → Settings).
+Set your model paths via Settings (tray menu → Settings).
 
 ## Permissions — what and why
-
-FlowLocal requests exactly three macOS permissions:
 
 | Permission | Why it's needed |
 |-----------|----------------|
@@ -45,27 +56,18 @@ FlowLocal requests exactly three macOS permissions:
 | **Accessibility** | Synthesises the Cmd+V keystroke that pastes transcribed text at your cursor |
 | **Input Monitoring** | Detects when you hold RIGHT-⌘ without intercepting any other keys |
 
-All three are checked at startup. The onboarding window stays open (and auto-updates) until all are granted. The app runs in degraded mode if any are missing — it just cannot record or type.
+## Human acceptance checklist (v1 DoD)
 
-## Phase 1 acceptance test (manual)
+Run once all permissions are granted and both Whisper and Ollama models are configured:
 
-Run once all permissions are granted and a Whisper model is configured:
-
-1. Open TextEdit, create a new plain-text document, click inside it.
-2. Hold RIGHT-⌘. Menu bar icon changes to "recording" state (filled circle).
-3. Say "hello world". Release RIGHT-⌘. Icon transitions to "processing" (ring+dot).
-4. Within a few seconds "hello world" (or close variant) appears in TextEdit. Icon returns to idle (hollow circle).
-5. Repeat in a browser address bar and a Slack message input.
-6. Check logs (stdout / Console.app, filter "FlowLocal") for a line like:
-   ```
-   [pipeline] record_ms=2341 stt_ms=890 inject_ms=12 method=Paste
-   ```
-
-**Latency targets (Apple Silicon, ggml-base.en):**
-- Record-to-paste: < 3 s for a 3-second utterance
-- STT: < 1 s
-
-See [BENCHMARKS.md](BENCHMARKS.md) for detailed measurements.
+- [ ] **1. Dictation into apps** — Open TextEdit (plain text), Slack, and a browser text field. Hold RIGHT-⌘, speak "hello world", release. Transcribed text appears within ~3 s in each app.
+- [ ] **2. Rambly cleanup + dictated list** — Say "Um, so first update the deployment script, second test it on staging, third roll it out to production, and fourth monitor the error rates for 24 hours." Verify: filler words removed, items on separate lines (or numbered list if using qwen2.5:7b-instruct — see Known Limitations).
+- [ ] **3. Tone difference: Mail vs Slack** — Dictate the same sentence in Apple Mail compose window and in a Slack message box. See BENCHMARKS.md for expected tone differences (complete sentences vs concise).
+- [ ] **4. Command Mode rewrite on selection** — Select a sentence in TextEdit. Hold SHIFT + RIGHT-⌘, say "make this more professional", release. Selected text is replaced with a cleaned version.
+- [ ] **5. Dictionary term** — Settings → Dictionary tab → add "jon" → "John". Dictate "send it to jon". Verify "John" appears.
+- [ ] **6. Sub-2 s check + latency log** — After a short dictation, check Console.app (filter "FlowLocal") or stdout for a line like `[pipeline] record_ms=... stt_ms=... cleanup_ms=... inject_ms=... method=Paste`. Verify record-to-paste under ~2.5 s for a 3-second utterance (see BENCHMARKS.md for expected numbers by stage).
+- [ ] **7. Wi-Fi OFF full loop** — Disable Wi-Fi. Dictate normally. Transcription and injection must still work (STT is fully offline; cleanup calls localhost Ollama only).
+- [ ] **8. Onboarding/permissions** — Revoke Accessibility permission in System Settings → Privacy & Security → Accessibility. Relaunch app. Onboarding window appears. Grant permission. App starts hotkey without restart.
 
 ## Architecture
 
@@ -76,57 +78,47 @@ RIGHT-⌘ hold/release
         │
    pipeline.rs  Idle → Recording → Processing → Idle
         │          │                   │
-   audio.rs    capture (cpal)     stt.rs (whisper-rs)
+   audio.rs    capture (cpal)     stt.rs (whisper-rs/Metal)
                                        │
-                                  inject.rs (Cmd+V / AX)
+                                  cleanup.rs (Ollama localhost)
+                                       │
+                                  inject.rs (Cmd+V / AX / char-by-char)
 ```
 
-Events emitted to the UI: `flowlocal://state`, `flowlocal://permissions`, `flowlocal://transcript` (includes `bundle_id` + `category` as of Phase 3).
+Events emitted to the UI: `flowlocal://state`, `flowlocal://permissions`, `flowlocal://transcript` (includes `bundle_id` + `category`), `flowlocal://partial` (overlay live text).
 
-## Per-app context awareness (Phase 3 / Task 5.1)
+## Per-app context awareness
 
-FlowLocal detects the frontmost application at hotkey PRESS time and adjusts the
-LLM cleanup tone accordingly.  Bundle ID only — no window titles, no screenshots.
+FlowLocal detects the frontmost application at hotkey PRESS time and adjusts LLM cleanup tone.
 
 | Category | Apps | LLM guidance |
 |----------|------|--------------|
-| Email | Mail, Outlook, Spark | Complete sentences, greeting/sign-off preserved, professional punctuation |
-| WorkChat | Slack, Teams | Concise, sentence case, light punctuation, no salutations |
-| PersonalChat | Messages, WhatsApp, Telegram, Discord | Casual, contractions OK, minimal punctuation |
-| Code | Xcode, VS Code, Cursor, JetBrains, Terminal, iTerm, Ghostty, Warp | Verbatim-leaning, no identifier reformatting, no smart quotes |
+| Email | Mail, Outlook, Spark | Complete sentences, professional punctuation |
+| WorkChat | Slack, Teams | Concise, sentence case, light punctuation |
+| PersonalChat | Messages, WhatsApp | Casual, contractions OK, minimal punctuation |
+| Code | Xcode, VS Code, Terminal | Verbatim-leaning, no identifier reformatting |
 | Other | Everything else | Neutral default cleanup |
 
-### Overriding categories
-
-Add an `app_categories` object to `settings.json`
-(`~/Library/Application Support/FlowLocal/settings.json`):
-
-```json
-{
-  "app_categories": {
-    "com.yourcompany.internalchat": "WorkChat",
-    "com.example.customeditor": "Code"
-  }
-}
-```
-
-Valid values: `"Email"`, `"WorkChat"`, `"PersonalChat"`, `"Code"`, `"Other"`.
-
-> **Phase 5 note**: A visual category-override editor in the Settings window
-> (bundle ID → category dropdown) is deferred to Phase 5 polish.  The
-> `app_categories` field is fully wired; edit `settings.json` directly for now.
+Override via `app_categories` in `~/Library/Application Support/FlowLocal/settings.json`.
 
 ## Current status
 
-**Phases 1–3 (Task 5.1) complete:**
-- Menu bar app, no Dock icon
-- Push-to-talk hotkey via CGEventTap
-- Local STT with whisper.cpp + Metal
-- Text injection via Cmd+V paste
-- Permission onboarding with deferred hotkey init
-- Pipeline state machine with per-stage latency logging
-- Ollama LLM cleanup pass with configurable model
-- Live partial transcription overlay (base.en tick)
-- Per-app context awareness: bundle-ID → tone category at press time
+**v1 feature-complete — Phases 0–4 (dev-run mode)**
 
-Phases 4–5 (multi-model A/B, preferences UI polish) are upcoming.
+- Menu bar app, no Dock icon
+- Push-to-talk hotkey via CGEventTap (rebinds immediately on Settings save)
+- Local STT with whisper.cpp + Metal (large-v3-turbo final, base.en partial overlay)
+- Text injection: Cmd+V paste → char-by-char CGEvent → AX fallback chain
+- Permission onboarding with deferred hotkey init
+- Ollama LLM cleanup pass (localhost-only, configurable model)
+- Live partial transcription overlay during recording
+- Per-app context awareness: tone category at press time
+- Command Mode: SHIFT + hotkey → spoken instruction → Ollama structured output → replace selection or inject at cursor
+- Personal dictionary with auto-learn suggestions
+- Settings UI with hotkey, model path, Ollama config, dictionary management
+
+See [BENCHMARKS.md](BENCHMARKS.md) for detailed latency measurements.
+
+## Known limitations
+
+> **List auto-formatting:** `gemma3:4b` outputs list items on separate lines (improved from v0 prose) but does not convert "First/Second/Third" ordinals to "1./2./3." numbered format. Switch to `qwen2.5:7b-instruct` (Settings → Ollama model) for automatic numbered list formatting — one setting change, same warm latency profile (~1.8–2.5 s). See BENCHMARKS.md I2 re-verify section for the evidence.

@@ -56,8 +56,14 @@ const MAX_DURATION_SECS: u64 = 5 * 60; // 5 minutes
 /// - `Ok(Vec<f32>)` containing mono PCM at 16 000 Hz suitable for Whisper.
 /// - `Err` if resampler construction fails (e.g., invalid rate combinations).
 ///
-/// # Panics
-/// If channels > 1 and samples.len() is not a multiple of channels.
+/// # Partial-frame drop
+///
+/// If `channels > 1` and `samples.len()` is not a multiple of `channels`,
+/// `chunks_exact` silently drops the trailing partial frame (fewer than
+/// `channels` samples).  This is intentional: a partial interleaved frame
+/// carries no complete audio information and would introduce a DC bias if
+/// zero-padded.  In practice the cpal callback always delivers complete
+/// frames, so the remainder is zero or one sample and the effect is inaudible.
 pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Result<Vec<f32>> {
     use rubato::{FftFixedIn, Resampler};
 
