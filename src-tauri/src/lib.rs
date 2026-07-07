@@ -1,5 +1,7 @@
 pub mod audio;
 pub mod cleanup;
+#[cfg(target_os = "macos")]
+pub mod command_mode;
 pub mod context;
 pub mod dictionary;
 pub mod hotkey;
@@ -153,8 +155,8 @@ fn try_start_hotkey(
     let cb = move |event: HotkeyEvent| {
         let mut pl = pipeline_cb.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            HotkeyEvent::PressStart => pl.on_press_start(),
-            HotkeyEvent::PressEnd { .. } => pl.on_press_end(),
+            HotkeyEvent::PressStart { mode } => pl.on_press_start(mode),
+            HotkeyEvent::PressEnd { mode } => pl.on_press_end(mode),
         }
     };
 

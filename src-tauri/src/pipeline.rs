@@ -30,12 +30,14 @@ pub struct TranscriptEvent {
     /// Raw STT output before LLM cleanup.
     pub raw: String,
     /// Text after cleanup (equals `raw` when cleanup is skipped or fails).
+    /// For Command Mode, contains the command payload (produced text).
     pub cleaned: String,
     /// Milliseconds spent recording audio.
     pub record_ms: u128,
     /// Milliseconds spent on STT inference.
     pub stt_ms: u128,
     /// Milliseconds spent on LLM cleanup (0 when cleanup is disabled or skipped).
+    /// For Command Mode, contains command round-trip latency.
     pub cleanup_ms: u128,
     /// Bundle ID of the frontmost app at hotkey press time.
     /// `None` when detection was unavailable (non-macOS or NSWorkspace returned nil).
@@ -44,6 +46,11 @@ pub struct TranscriptEvent {
     /// App category string derived from `bundle_id` via `context::categorize`.
     /// One of: `"Email"`, `"WorkChat"`, `"PersonalChat"`, `"Code"`, `"Other"`.
     pub category: String,
+    /// Error message for failed Command Mode operations.
+    /// `None` on success or when this is a Dictation-mode transcript.
+    /// NEVER inject error text — surface via tray tooltip and this field only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -151,7 +158,8 @@ pub use macos_pipeline::Pipeline;
 #[cfg(target_os = "macos")]
 mod macos_pipeline {
     use super::{PipelineStateMachine, TranscriptEvent};
-    use crate::{audio::AudioCapture, cleanup, context, dictionary, inject, set_tray_state, settings, stt, TrayState};
+    use crate::{audio::AudioCapture, cleanup, command_mode, context, dictionary, inject, set_tray_state, settings, stt, TrayState};
+    use crate::hotkey::HotkeyMode;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -277,6 +285,13 @@ mod macos_pipeline {
         /// for the LLM cleanup pass.  Cleared at the start of each dictation
         /// so stale context never bleeds into a new session.
         captured_app: Option<context::AppInfo>,
+        /// Text selection captured at Command-mode PRESS time.
+        ///
+        /// For Dictation mode this is always `None`.  For Command mode, the
+        /// pipeline grabs the current selection via AX (primary) or ⌘C
+        /// (fallback) at press time — before recording changes focus.
+        /// `None` = nothing was selected (valid; some commands don't need one).
+        captured_selection: Option<String>,
         /// Monotonically increasing counter incremented on every press-start.
         ///
         /// The auto-learn watcher captures the current value at spawn time and
@@ -292,12 +307,17 @@ mod macos_pipeline {
                 capture,
                 partial_ticker: None,
                 captured_app: None,
+                captured_selection: None,
                 generation: Arc::new(AtomicUsize::new(0)),
             }
         }
 
         /// Handle hotkey press-start. Starts audio capture and the partial tick.
-        pub fn on_press_start(&mut self) {
+        ///
+        /// For Command mode (`mode == HotkeyMode::Command`), also captures the
+        /// current selection via AX (primary) or ⌘C (fallback) at press time —
+        /// before any UI change alters the frontmost app's focus.
+        pub fn on_press_start(&mut self, mode: HotkeyMode) {
             if self.sm.on_press_start().is_none() {
                 return;
             }
@@ -305,6 +325,9 @@ mod macos_pipeline {
             // Increment generation counter to signal any running auto-learn
             // watcher that a new dictation cycle has started.
             self.generation.fetch_add(1, Ordering::Relaxed);
+
+            // Clear stale session state from a previous cycle.
+            self.captured_selection = None;
 
             // ── Capture frontmost app FIRST ───────────────────────────────────
             // Must run before any UI change (tray icon, overlay) that might
@@ -344,6 +367,17 @@ mod macos_pipeline {
             }
             drop(guard);
 
+            // ── Command mode: capture selection at press time ─────────────────
+            // Must run BEFORE the partial tick or any other I/O so the
+            // frontmost app is still focused and the selection is intact.
+            if mode == HotkeyMode::Command {
+                self.captured_selection = command_mode::capture_selection(&self.app);
+                log::info!(
+                    "[command_mode] selection at press: {:?}",
+                    self.captured_selection.as_deref().unwrap_or("<none>")
+                );
+            }
+
             // Start partial tick loop if enabled in settings.
             let current_settings = {
                 let p = settings::app_settings_path(&self.app)
@@ -360,8 +394,10 @@ mod macos_pipeline {
             }
         }
 
-        /// Handle hotkey press-end. Stops audio, runs STT, injects text.
-        pub fn on_press_end(&mut self) {
+        /// Handle hotkey press-end. Stops audio, runs STT, then branches on mode:
+        /// - `Dictation`: dictionary.apply → LLM cleanup → inject → auto-learn.
+        /// - `Command`: instruction → Ollama structured-output → apply per matrix.
+        pub fn on_press_end(&mut self, mode: HotkeyMode) {
             let (_, record_ms) = match self.sm.on_press_end() {
                 Some(r) => r,
                 None => return,
@@ -473,6 +509,7 @@ mod macos_pipeline {
                         cleanup_ms: 0,
                         bundle_id: bundle_id_opt,
                         category: category_str,
+                        error: None,
                     },
                 );
                 self.back_to_idle();
@@ -481,7 +518,153 @@ mod macos_pipeline {
 
             log::info!("[pipeline] raw transcript: {transcript:?}");
 
-            // ── Dictionary apply (both paths) ─────────────────────────────
+            // ── Branch on mode ────────────────────────────────────────────
+            match mode {
+                HotkeyMode::Command => {
+                    self.run_command_mode(
+                        transcript,
+                        record_ms,
+                        stt_ms,
+                        bundle_id_opt,
+                        category_str,
+                        &current_settings,
+                    );
+                }
+                HotkeyMode::Dictation => {
+                    self.run_dictation_mode(
+                        transcript,
+                        record_ms,
+                        stt_ms,
+                        bundle_id_opt,
+                        category_str,
+                        tone,
+                        &current_settings,
+                    );
+                }
+            }
+
+            self.back_to_idle();
+        }
+
+        /// Command Mode processing: STT output is the spoken INSTRUCTION.
+        ///
+        /// No dictionary.apply, no cleanup pass (brief binding).
+        /// Sends instruction + selection to Ollama with JSON schema structured output.
+        /// Applies result per the target×selection matrix.
+        /// Failures notify via tray tooltip + transcript event error field — NEVER inject error text.
+        #[allow(clippy::too_many_arguments)]
+        fn run_command_mode(
+            &mut self,
+            instruction: String,
+            record_ms: u128,
+            stt_ms: u128,
+            bundle_id_opt: Option<String>,
+            category_str: String,
+            settings: &settings::Settings,
+        ) {
+            log::info!("[command_mode] instruction: {instruction:?}");
+
+            let engine = command_mode::CommandEngine::new(
+                &settings.ollama_url,
+                &settings.ollama_model,
+            );
+            let selection_ref = self.captured_selection.as_deref();
+            let command_start = std::time::Instant::now();
+
+            match engine.run(&instruction, selection_ref) {
+                Ok(response) => {
+                    let command_ms = command_start.elapsed().as_millis();
+                    log::info!(
+                        "[command_mode] action={:?} target={:?} payload={:?} command_ms={command_ms}",
+                        response.action, response.target, response.payload
+                    );
+
+                    emit_transcript(
+                        &self.app,
+                        TranscriptEvent {
+                            raw: instruction.clone(),
+                            cleaned: response.payload.clone(),
+                            record_ms,
+                            stt_ms,
+                            cleanup_ms: command_ms,
+                            bundle_id: bundle_id_opt,
+                            category: category_str,
+                            error: None,
+                        },
+                    );
+
+                    let decision = command_mode::apply_decision(&response, &self.captured_selection);
+                    match decision {
+                        command_mode::ApplyDecision::Noop => {
+                            log::warn!("[command_mode] payload is empty — no-op");
+                            if let Some(tray) = self.app.tray_by_id("main") {
+                                let _ = tray.set_tooltip(Some(
+                                    "FlowLocal — Command Mode: empty payload",
+                                ));
+                            }
+                        }
+                        command_mode::ApplyDecision::Replace
+                        | command_mode::ApplyDecision::AtCursor => {
+                            // Replace works because the selection is still highlighted when we inject.
+                            // AtCursor injects at the current caret position.
+                            // Both use insert_text — the distinction is semantic, not mechanical.
+                            match inject::insert_text(&self.app, &response.payload) {
+                                Ok(method) => {
+                                    log::info!("[command_mode] injected via {method:?}");
+                                    // NO auto-learn in Command mode (brief binding).
+                                }
+                                Err(e) => {
+                                    log::error!("[command_mode] inject failed: {e}");
+                                    if let Some(tray) = self.app.tray_by_id("main") {
+                                        let _ = tray.set_tooltip(Some(
+                                            "FlowLocal — Command Mode: inject failed",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let command_ms = command_start.elapsed().as_millis();
+                    log::error!("[command_mode] Ollama error: {e}");
+                    if let Some(tray) = self.app.tray_by_id("main") {
+                        let _ = tray.set_tooltip(Some(
+                            "FlowLocal — Command Mode error (check Ollama)",
+                        ));
+                    }
+                    // Emit transcript event with error field.
+                    // NEVER inject error text (brief binding).
+                    emit_transcript(
+                        &self.app,
+                        TranscriptEvent {
+                            raw: instruction,
+                            cleaned: String::new(),
+                            record_ms,
+                            stt_ms,
+                            cleanup_ms: command_ms,
+                            bundle_id: bundle_id_opt,
+                            category: category_str,
+                            error: Some(e),
+                        },
+                    );
+                }
+            }
+        }
+
+        /// Dictation Mode processing: dictionary.apply → LLM cleanup → inject → auto-learn.
+        #[allow(clippy::too_many_arguments)]
+        fn run_dictation_mode(
+            &mut self,
+            transcript: String,
+            record_ms: u128,
+            stt_ms: u128,
+            bundle_id_opt: Option<String>,
+            category_str: String,
+            tone: Option<&'static str>,
+            settings: &settings::Settings,
+        ) {
+            // ── Dictionary apply ──────────────────────────────────────────
             // Pipeline order (ARCHITECTURE.md binding):
             //   STT → dictionary.apply → cleanup(with glossary) → inject
             //   STT → dictionary.apply → inject          (raw / ≤50 chars)
@@ -502,11 +685,11 @@ mod macos_pipeline {
             }
 
             // ── Cleanup (LLM pass) ────────────────────────────────────────
-            let (cleaned, cleanup_ms) = if current_settings.cleanup_enabled {
+            let (cleaned, cleanup_ms) = if settings.cleanup_enabled {
                 let engine = cleanup::CleanupEngine::new(
-                    &current_settings.ollama_url,
-                    &current_settings.ollama_model,
-                    current_settings.cleanup_prompt.as_deref(),
+                    &settings.ollama_url,
+                    &settings.ollama_model,
+                    settings.cleanup_prompt.as_deref(),
                 );
                 let cleanup_start = std::time::Instant::now();
                 let cleaned = engine
@@ -536,6 +719,7 @@ mod macos_pipeline {
                     cleanup_ms,
                     bundle_id: bundle_id_opt,
                     category: category_str,
+                    error: None,
                 },
             );
 
@@ -554,7 +738,7 @@ mod macos_pipeline {
                     // already complete when insert_text returns.  The watcher
                     // runs on its own thread and stops when the generation
                     // counter changes (next hotkey press) or after 30 s.
-                    if current_settings.auto_learn && !cleaned.is_empty() {
+                    if settings.auto_learn && !cleaned.is_empty() {
                         let text_injected = cleaned.clone();
                         let current_gen = self.generation.load(Ordering::Relaxed);
                         let gen_arc = Arc::clone(&self.generation);
@@ -581,8 +765,6 @@ mod macos_pipeline {
                     );
                 }
             }
-
-            self.back_to_idle();
         }
 
         fn back_to_idle(&mut self) {

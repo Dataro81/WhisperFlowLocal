@@ -178,3 +178,18 @@ Levers to close the remaining ~0.2–0.3 s gap (Phase 3+):
    0.31.1 with novel suffixes — re-test on upgrade).
 3. The partials overlay already gives sub-1 s perceived feedback while the final
    cleaned text lands.
+
+## Phase 4 — Command Mode (Task 6.1)
+
+**Machine:** Apple M4 · **Date:** 2026-07-07 · **Ollama 0.31.1** · model: `gemma3:4b`
+**Test:** `cargo test -- --ignored live_ollama_command_mode_rewrite --nocapture`
+
+| Test case | Instruction | Selection | action | payload | Latency |
+|---|---|---|---|---|---|
+| Rewrite (live #[ignore]) | "make this more professional" | "i think we shuld go ahead with teh plan" | Rewrite | "I recommend proceeding with the plan." | **6116 ms** |
+
+**Notes:**
+- Latency includes a cold Ollama model-load for `gemma3:4b` (≈ 2–3 s overhead on first call after idle).
+- Warm steady-state Command Mode round-trip expected: **~2–3 s** (similar to the cleanup pass, same model, slightly longer system prompt).
+- JSON schema structured output via Ollama `format` field — model reliably returned valid JSON matching the schema on first attempt.
+- `stream: false`, 30 s timeout; no dictionary.apply, no cleanup pass (raw STT → instruction).

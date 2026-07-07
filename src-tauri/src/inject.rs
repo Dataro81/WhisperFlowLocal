@@ -408,6 +408,20 @@ extern "C" {
         encoding: u32,
         isExternalRepresentation: bool,
     ) -> *const c_void; // CFStringRef
+
+    /// Returns the number of UTF-16 code units in the string.
+    fn CFStringGetLength(theString: *const c_void) -> isize; // CFStringRef → CFIndex
+
+    /// Returns the maximum byte capacity needed for a CFString encoded as `encoding`.
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+
+    /// Copies the string into `buffer` (null-terminated).  Returns `true` on success.
+    fn CFStringGetCString(
+        theString: *const c_void, // CFStringRef
+        buffer: *mut u8,
+        bufferSize: isize,
+        encoding: u32,
+    ) -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -651,6 +665,147 @@ pub(crate) fn utf16_chunks(text: &str, max_units: usize) -> Vec<Vec<u16>> {
     }
 
     result
+}
+
+// ── Selection read (for Command Mode) ────────────────────────────────────────
+
+/// Read the currently selected text via AX `kAXSelectedTextAttribute`.
+///
+/// Non-destructive: does not synthesize any keystrokes or modify the clipboard.
+///
+/// Returns `Err` when:
+/// - The AX framework is not trusted (Accessibility permission not granted).
+/// - No element is focused.
+/// - The focused element does not expose `kAXSelectedTextAttribute`.
+/// - No text is selected (returns `Ok("")` which callers should treat as "nothing selected").
+pub fn read_selected_text() -> Result<String> {
+    unsafe {
+        let system_wide = AXUIElementCreateSystemWide();
+        if system_wide.is_null() {
+            return Err(anyhow!("AXUIElementCreateSystemWide returned null"));
+        }
+        let _sw_guard = CfGuard(system_wide);
+
+        let (focused_attr, _fa_guard) = create_cfstring("AXFocusedUIElement")?;
+        let (selected_attr, _sa_guard) = create_cfstring("AXSelectedText")?;
+
+        // Get focused element.
+        let mut focused: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(system_wide, focused_attr, &mut focused);
+        if err != KAX_ERROR_SUCCESS || focused.is_null() {
+            return Err(anyhow!(
+                "AXUIElementCopyAttributeValue(kAXFocusedUIElement) failed: AXError={err}"
+            ));
+        }
+        let _focused_guard = CfGuard(focused);
+
+        // Get selected text attribute value (a CFStringRef).
+        let mut value: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(focused, selected_attr, &mut value);
+        if err != KAX_ERROR_SUCCESS || value.is_null() {
+            return Err(anyhow!(
+                "AXUIElementCopyAttributeValue(kAXSelectedText) failed: AXError={err}"
+            ));
+        }
+        let _value_guard = CfGuard(value);
+
+        // Decode CFStringRef → Rust String.
+        let len = CFStringGetLength(value);
+        // +1 for null terminator, × 4 for worst-case UTF-8 per UTF-16 unit.
+        let buf_size = CFStringGetMaximumSizeForEncoding(len, KCF_STRING_ENCODING_UTF8) + 1;
+        if buf_size <= 1 {
+            // Empty string selected (valid: user has a zero-length selection = caret).
+            return Ok(String::new());
+        }
+        let mut buf: Vec<u8> = vec![0u8; buf_size as usize];
+        let ok = CFStringGetCString(value, buf.as_mut_ptr(), buf_size, KCF_STRING_ENCODING_UTF8);
+        if !ok {
+            return Err(anyhow!("CFStringGetCString failed (encoding conversion error)"));
+        }
+        // Find null terminator.
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(String::from_utf8_lossy(&buf[..nul]).into_owned())
+    }
+}
+
+/// Synthesize ⌘C using enigo 0.6.
+///
+/// **MUST be called from the macOS main thread.**  Wrap in
+/// `app.run_on_main_thread(...)` when calling from a background thread.
+fn synthesize_cmd_c() -> Result<(), String> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    let mut enigo = Enigo::new(&Settings::default())
+        .map_err(|e| format!("Enigo::new failed: {e}"))?;
+
+    // kVK_ANSI_C = 8 (virtual key code, layout-independent).
+    enigo
+        .key(Key::Meta, Direction::Press)
+        .map_err(|e| format!("Meta press: {e}"))?;
+    enigo
+        .key(Key::Other(8), Direction::Click)
+        .map_err(|e| format!("C click (kVK_ANSI_C=8): {e}"))?;
+    std::thread::sleep(Duration::from_millis(PASTE_COMBO_DELAY_MS));
+    enigo
+        .key(Key::Meta, Direction::Release)
+        .map_err(|e| format!("Meta release: {e}"))?;
+
+    Ok(())
+}
+
+/// Copy the current selection to clipboard via ⌘C, then read and return the text.
+///
+/// Saves and restores the clipboard around the operation so the user's
+/// clipboard content is preserved.
+///
+/// This is the **fallback** for [`read_selected_text`] when the AX read fails.
+/// Requires Accessibility permission (the ⌘C synthesis posts CGEvents).
+///
+/// Returns `Err` when:
+/// - The ⌘C synthesis fails or times out.
+/// - The clipboard cannot be read after the copy.
+pub fn copy_selection_via_clipboard_read(app: &AppHandle) -> Result<String> {
+    use arboard::Clipboard;
+
+    // Save existing clipboard before clobbering it with ⌘C.
+    let previous = Clipboard::new()
+        .and_then(|mut cb| cb.get_text())
+        .unwrap_or_default();
+
+    // Settle before ⌘C so apps see a stable clipboard state.
+    std::thread::sleep(Duration::from_millis(60));
+
+    // Synthesize ⌘C on the main thread.
+    if is_running_on_main_thread() {
+        log::warn!("[inject] copy_selection_via_clipboard_read called on main thread; running inline");
+        synthesize_cmd_c().map_err(|e| anyhow!("⌘C synthesis failed: {e}"))?;
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        app.run_on_main_thread(move || {
+            let _ = tx.send(synthesize_cmd_c());
+        })
+        .map_err(|_| anyhow!("run_on_main_thread dispatch failed for ⌘C"))?;
+
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(result) => result.map_err(|e| anyhow!("⌘C synthesis failed: {e}"))?,
+            Err(_) => return Err(anyhow!("⌘C synthesis channel timed out")),
+        }
+    }
+
+    // Brief settle to let the app populate the clipboard.
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Read the clipboard text that ⌘C wrote.
+    let selected = Clipboard::new()
+        .and_then(|mut cb| cb.get_text())
+        .map_err(|e| anyhow!("clipboard read after ⌘C failed: {e}"))?;
+
+    // Restore the previous clipboard content.
+    if let Ok(mut cb) = Clipboard::new() {
+        let _ = cb.set_text(&previous);
+    }
+
+    Ok(selected)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

@@ -74,7 +74,10 @@ pub enum HotkeyMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyEvent {
     /// The push-to-talk key was pressed; recording should start.
-    PressStart,
+    PressStart {
+        /// The mode determined at press time (Dictation vs Command/SHIFT).
+        mode: HotkeyMode,
+    },
     /// The push-to-talk key was released; recording should stop.
     PressEnd {
         /// The mode that was active when the key was first pressed.
@@ -173,7 +176,7 @@ impl PttStateMachine {
             // Key pressed while idle → start recording
             (true, PttState::Idle) => {
                 self.state = PttState::Pressed { mode };
-                Some(HotkeyEvent::PressStart)
+                Some(HotkeyEvent::PressStart { mode })
             }
 
             // Key pressed while already pressed → ignore (key repeat / modifier bounce)
@@ -587,7 +590,7 @@ mod tests {
     fn press_start_dictation_mode() {
         let mut sm = make_sm();
         let evt = sm.process(&raw(DICTATION_ID, true));
-        assert_eq!(evt, Some(HotkeyEvent::PressStart));
+        assert_eq!(evt, Some(HotkeyEvent::PressStart { mode: HotkeyMode::Dictation }));
         assert_eq!(sm.state, PttState::Pressed { mode: HotkeyMode::Dictation });
     }
 
@@ -595,7 +598,7 @@ mod tests {
     fn press_start_command_mode() {
         let mut sm = make_sm();
         let evt = sm.process(&raw(COMMAND_ID, true));
-        assert_eq!(evt, Some(HotkeyEvent::PressStart));
+        assert_eq!(evt, Some(HotkeyEvent::PressStart { mode: HotkeyMode::Command }));
         assert_eq!(sm.state, PttState::Pressed { mode: HotkeyMode::Command });
     }
 
@@ -649,7 +652,7 @@ mod tests {
         assert_eq!(sm.state, PttState::Idle, "reset must clear pressed state");
         // After reset, the next press should start fresh.
         let evt = sm.process(&raw(DICTATION_ID, true));
-        assert_eq!(evt, Some(HotkeyEvent::PressStart));
+        assert_eq!(evt, Some(HotkeyEvent::PressStart { mode: HotkeyMode::Dictation }));
     }
 
     #[test]
@@ -657,7 +660,7 @@ mod tests {
         // When Command variant is disabled, all presses are Dictation.
         let mut sm = PttStateMachine::new(DICTATION_ID, None);
         let evt = sm.process(&raw(DICTATION_ID, true));
-        assert_eq!(evt, Some(HotkeyEvent::PressStart));
+        assert_eq!(evt, Some(HotkeyEvent::PressStart { mode: HotkeyMode::Dictation }));
         assert_eq!(sm.state, PttState::Pressed { mode: HotkeyMode::Dictation });
         // Release
         let evt = sm.process(&raw(DICTATION_ID, false));
@@ -668,7 +671,7 @@ mod tests {
     fn full_dictation_cycle() {
         // Verify a complete press → release cycle for the happy path.
         let mut sm = make_sm();
-        assert_eq!(sm.process(&raw(DICTATION_ID, true)), Some(HotkeyEvent::PressStart));
+        assert_eq!(sm.process(&raw(DICTATION_ID, true)), Some(HotkeyEvent::PressStart { mode: HotkeyMode::Dictation }));
         assert_eq!(
             sm.process(&raw(DICTATION_ID, false)),
             Some(HotkeyEvent::PressEnd { mode: HotkeyMode::Dictation })
@@ -680,7 +683,7 @@ mod tests {
     #[test]
     fn full_command_cycle() {
         let mut sm = make_sm();
-        assert_eq!(sm.process(&raw(COMMAND_ID, true)), Some(HotkeyEvent::PressStart));
+        assert_eq!(sm.process(&raw(COMMAND_ID, true)), Some(HotkeyEvent::PressStart { mode: HotkeyMode::Command }));
         assert_eq!(
             sm.process(&raw(COMMAND_ID, false)),
             Some(HotkeyEvent::PressEnd { mode: HotkeyMode::Command })
@@ -700,7 +703,7 @@ mod tests {
 
         // Press bare hotkey → Dictation mode, PressStart.
         let start = sm.process(&raw(DICTATION_ID, true));
-        assert_eq!(start, Some(HotkeyEvent::PressStart));
+        assert_eq!(start, Some(HotkeyEvent::PressStart { mode: HotkeyMode::Dictation }));
         assert_eq!(sm.state, PttState::Pressed { mode: HotkeyMode::Dictation });
 
         // Release arrives tagged as COMMAND_ID (user held Shift before lifting).
