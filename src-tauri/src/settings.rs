@@ -133,6 +133,11 @@ pub struct Settings {
     #[serde(default = "default_auto_learn")]
     pub auto_learn: bool,
 
+    /// The audio input device name to use for recording.
+    /// `None` → use the system default microphone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_device: Option<String>,
+
     /// Unknown/future fields, preserved verbatim on rewrite.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -152,6 +157,7 @@ impl Default for Settings {
             partial_model_path: default_partial_model_path(),
             app_categories: default_app_categories(),
             auto_learn: default_auto_learn(),
+            input_device: None,
             extra: HashMap::new(),
         }
     }
@@ -301,6 +307,7 @@ mod tests {
             partial_model_path: "/tmp/base.en.bin".to_string(),
             app_categories: HashMap::new(),
             auto_learn: false,
+            input_device: Some("Test Mic".to_string()),
             extra: HashMap::new(),
         };
 
@@ -313,6 +320,7 @@ mod tests {
         assert_eq!(loaded.ollama_model, "llama3:8b");
         assert_eq!(loaded.ollama_url, "http://localhost:11435");
         assert_eq!(loaded.cleanup_prompt.as_deref(), Some("custom prompt"));
+        assert_eq!(loaded.input_device.as_deref(), Some("Test Mic"));
     }
 
     // Defaults: missing file returns sane defaults.
@@ -369,5 +377,43 @@ mod tests {
 
         assert_eq!(reloaded["future_feature"], "some_value");
         assert_eq!(reloaded["future_nested"]["key"], 42);
+    }
+
+    // input_device = None must not appear in serialized JSON (skip_serializing_if).
+    #[test]
+    fn test_input_device_none_omitted_from_json() {
+        let path = tmp_path("input_device_none", "settings.json");
+
+        let settings = Settings {
+            input_device: None,
+            ..Settings::default()
+        };
+
+        save_to(&path, &settings).expect("save_to failed");
+        let bytes = std::fs::read(&path).unwrap();
+        let json_str = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !json_str.contains("input_device"),
+            "input_device key should be absent from JSON when None, got: {}",
+            json_str
+        );
+    }
+
+    // input_device = Some(...) must survive a save → load round-trip.
+    #[test]
+    fn test_input_device_some_round_trips() {
+        let path = tmp_path("input_device_some", "settings.json");
+
+        let settings = Settings {
+            input_device: Some("MacBook Pro Microphone".to_string()),
+            ..Settings::default()
+        };
+
+        save_to(&path, &settings).expect("save_to failed");
+        let loaded = load_from(&path);
+        assert_eq!(
+            loaded.input_device,
+            Some("MacBook Pro Microphone".to_string())
+        );
     }
 }
