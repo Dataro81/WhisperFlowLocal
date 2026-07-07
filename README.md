@@ -118,6 +118,7 @@ Override via `app_categories` in `~/Library/Application Support/FlowLocal/settin
 - Command Mode: SHIFT + hotkey → spoken instruction → Ollama structured output → replace selection or inject at cursor
 - Personal dictionary with auto-learn suggestions
 - Settings UI with hotkey, model path, Ollama config, dictionary management
+- Microphone picker: choose a specific input device or "System default" (Settings → General); applies on next dictation without restart, falls back to system default if the saved mic is unplugged
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed latency measurements.
 
