@@ -94,6 +94,26 @@ export default function Onboarding() {
     }
   }
 
+  /**
+   * Trigger the macOS TCC microphone prompt via the plugin's request command.
+   * If the prompt is dismissed (or denied), offer System Settings as fallback.
+   * Re-queries permissions after the dialog closes so the badge updates.
+   */
+  async function requestMicrophone() {
+    try {
+      await invoke("request_microphone_permission");
+    } catch (e) {
+      console.error("request_microphone_permission failed:", e);
+    }
+    // Re-query after the TCC dialog closes regardless of outcome.
+    try {
+      const p = await invoke<PermissionStatus>("get_permissions");
+      setPerms(p);
+    } catch (e) {
+      console.error("get_permissions failed:", e);
+    }
+  }
+
   if (allGranted) {
     return (
       <div style={styles.container}>
@@ -141,7 +161,25 @@ export default function Onboarding() {
                 >
                   {granted ? "Granted" : "Missing"}
                 </span>
-                {!granted && (
+                {!granted && card.kind === "microphone" && (
+                  <>
+                    {/* Trigger the native TCC prompt first; fall back to
+                        System Settings if the user dismissed or it was already shown. */}
+                    <button
+                      style={styles.openBtn}
+                      onClick={requestMicrophone}
+                    >
+                      Request Access
+                    </button>
+                    <button
+                      style={styles.openBtn}
+                      onClick={() => openSettings(card.kind)}
+                    >
+                      Open Settings
+                    </button>
+                  </>
+                )}
+                {!granted && card.kind !== "microphone" && (
                   <button
                     style={styles.openBtn}
                     onClick={() => openSettings(card.kind)}

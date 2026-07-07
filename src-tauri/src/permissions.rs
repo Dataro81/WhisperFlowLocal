@@ -8,11 +8,23 @@
 //! require Accessibility + Input Monitoring. Microphone is checked separately
 //! (STT degrades gracefully if missing; it does NOT block the pipeline).
 //!
-//! ### Microphone check
-//! Uses `AVCaptureDevice authorizationStatusForMediaType:` via the `objc2`
-//! crate (same runtime already used by `inject.rs`).
-//! `#[link(name = "AVFoundation", kind = "framework")]` forces the framework
-//! to be loaded so the `AVCaptureDevice` class is available at runtime.
+//! ### Plugin integration (tauri-plugin-macos-permissions 2.x)
+//! The plugin exposes `check_*` and `request_*` async Tauri commands for
+//! accessibility, input_monitoring, and microphone.  `current_permissions()`
+//! must remain synchronous (called from a std::thread poll loop and from
+//! the synchronous `setup` callback), so we use the same underlying FFI that
+//! the plugin wraps rather than calling the plugin's async command functions:
+//!
+//! | Permission       | Plugin uses          | We use (equivalent)              |
+//! |------------------|----------------------|----------------------------------|
+//! | Accessibility    | application_is_trusted (macos-accessibility-client) | `AXIsProcessTrusted()` (same API) |
+//! | Input Monitoring | `IOHIDCheckAccess(1)` (IOKit)    | `IOHIDCheckAccess(1)` (IOKit) — **switched from CGPreflightListenEventAccess to match plugin** |
+//! | Microphone       | AVCaptureDevice authorizationStatusForMediaType:@"soun" | same objc2 call |
+//!
+//! For **requesting** microphone access, we delegate to the plugin's
+//! `request_microphone_permission()` which issues the real TCC prompt.
+//! Accessibility and Input Monitoring cannot be prompted programmatically
+//! (or prompt only fires once); we deep-link to System Settings instead.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +34,10 @@ use serde::{Deserialize, Serialize};
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {}
 
-// ── Accessibility check (ApplicationServices) ────────────────────────────────
+// ── Accessibility check (ApplicationServices / AXIsProcessTrusted) ──────────
+// Direct FFI equivalent to the plugin's `application_is_trusted()` from the
+// macos-accessibility-client crate — both call AXIsProcessTrusted(WithOptions).
+// We use direct FFI so current_permissions() stays synchronous.
 
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -41,18 +56,23 @@ fn ax_is_trusted() -> bool {
     }
 }
 
-// ── Input Monitoring check (CoreGraphics) ────────────────────────────────────
+// ── Input Monitoring check (IOKit / IOHIDCheckAccess) ────────────────────────
+// Matches tauri-plugin-macos-permissions 2.x `check_input_monitoring_permission`
+// which uses `IOHIDCheckAccess(1)` — return value 0 means Allowed.
+// (Previous implementation used CGPreflightListenEventAccess from CoreGraphics;
+// IOHIDCheckAccess is the authoritative TCC source for this permission.)
 
 #[cfg(target_os = "macos")]
-#[link(name = "CoreGraphics", kind = "framework")]
+#[link(name = "IOKit", kind = "framework")]
 extern "C" {
-    fn CGPreflightListenEventAccess() -> bool;
+    fn IOHIDCheckAccess(request: u32) -> u32;
 }
 
-fn cg_preflight_listen() -> bool {
+fn check_input_monitoring() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { CGPreflightListenEventAccess() }
+        // IOHIDCheckAccess returns 0 == Allowed, 1 == Denied, 2 == NotDetermined
+        unsafe { IOHIDCheckAccess(1) == 0 }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -61,6 +81,11 @@ fn cg_preflight_listen() -> bool {
 }
 
 // ── Microphone check (AVFoundation / ObjC runtime) ───────────────────────────
+// Identical implementation to tauri-plugin-macos-permissions
+// `check_microphone_permission`: AVCaptureDevice authorizationStatusForMediaType:
+// @"soun", status 3 == AVAuthorizationStatusAuthorized.
+// Used directly here so current_permissions() stays synchronous;
+// the plugin's version is async only because Tauri commands must be async.
 
 fn check_microphone() -> bool {
     #[cfg(target_os = "macos")]
@@ -108,7 +133,7 @@ pub fn current_permissions() -> PermissionStatus {
     PermissionStatus {
         microphone: check_microphone(),
         accessibility: ax_is_trusted(),
-        input_monitoring: cg_preflight_listen(),
+        input_monitoring: check_input_monitoring(),
     }
 }
 
@@ -156,6 +181,21 @@ pub fn open_permission_settings(kind: PermissionKind) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to open System Settings: {e}"))
+}
+
+/// Trigger the macOS TCC prompt for Microphone access.
+///
+/// Routes through `tauri_plugin_macos_permissions::request_microphone_permission`
+/// which calls `[AVCaptureDevice requestAccessForMediaType:@"soun" completionHandler:]`.
+/// The TCC dialog is modal; the command returns once it is dismissed.
+/// Re-query `get_permissions` after this call to read the updated status.
+///
+/// Note: Accessibility and Input Monitoring cannot be granted via a programmatic
+/// prompt (TCC only allows prompting once; subsequent calls are no-ops).
+/// Those permissions use the System Settings deep-link (`open_permission_settings`).
+#[tauri::command]
+pub async fn request_microphone_permission() -> Result<(), String> {
+    tauri_plugin_macos_permissions::request_microphone_permission().await
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────

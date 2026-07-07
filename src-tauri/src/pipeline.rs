@@ -116,7 +116,7 @@ impl PipelineStateMachine {
 
     /// Transition back to `Idle` after processing completes.
     pub fn finish_processing(&mut self) {
-        log::info!("[pipeline] → Idle");
+        log::info!("[pipeline] Processing → Idle");
         self.state = PipelineState::Idle;
     }
 }

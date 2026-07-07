@@ -226,9 +226,20 @@ pub fn run() {
             let _ = app.handle().emit("flowlocal://permissions", &perms);
 
             // ---- Permission-polling thread ----
-            // Runs every 1 s while the onboarding window is open.
-            // When Accessibility + Input Monitoring are granted, tries to start
-            // the hotkey manager and then exits.
+            // Three-mode lifecycle:
+            //
+            //   Mode 1 — onboarding open: poll every 1 s.
+            //     Keeps the onboarding UI status badges live as the user works
+            //     through each permission card.
+            //
+            //   Mode 2 — onboarding closed, hotkey not yet running: poll every 5 s.
+            //     Detects grants made directly in System Settings (i.e. the user
+            //     dismissed onboarding without granting, then granted later).
+            //     The slower interval avoids burning CPU while invisible, while
+            //     still ensuring the deferred tap-init fires without an app restart.
+            //
+            //   Mode 3 — hotkey running AND onboarding closed: break.
+            //     All required permissions granted; this thread's work is done.
             {
                 let app_poll = app.handle().clone();
                 let hotkey_str_poll = hotkey_str.clone();
@@ -238,7 +249,15 @@ pub fn run() {
                     .name("flowlocal-perm-poll".into())
                     .spawn(move || {
                         loop {
-                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            // Determine interval before sleeping (Mode 1 vs 2).
+                            let onboarding_open =
+                                app_poll.get_webview_window("onboarding").is_some();
+                            let interval = if onboarding_open {
+                                std::time::Duration::from_secs(1)
+                            } else {
+                                std::time::Duration::from_secs(5)
+                            };
+                            std::thread::sleep(interval);
 
                             let p = permissions::current_permissions();
                             let _ = app_poll.emit("flowlocal://permissions", &p);
@@ -255,8 +274,7 @@ pub fn run() {
                                 );
                             }
 
-                            // Stop when both needed permissions are granted
-                            // (hotkey is running) AND onboarding is closed.
+                            // Mode 3: exit once hotkey is running and onboarding is gone.
                             let hotkey_running = hm_state
                                 .0
                                 .lock()
@@ -266,13 +284,10 @@ pub fn run() {
                                 app_poll.get_webview_window("onboarding").is_some();
 
                             if hotkey_running && !onboarding_open {
-                                log::info!("[perm-poll] hotkey started and onboarding closed; exiting poll loop");
-                                break;
-                            }
-
-                            // Also stop if onboarding never existed (app was fully permissioned at startup).
-                            // In that case this thread just quietly exits after confirming.
-                            if hotkey_running && app_poll.get_webview_window("onboarding").is_none() {
+                                log::info!(
+                                    "[perm-poll] hotkey started and onboarding closed; \
+                                     exiting poll loop"
+                                );
                                 break;
                             }
                         }
@@ -287,6 +302,7 @@ pub fn run() {
             settings::set_settings,
             permissions::get_permissions,
             permissions::open_permission_settings,
+            permissions::request_microphone_permission,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FlowLocal")
