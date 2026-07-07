@@ -342,6 +342,19 @@ mod macos_pipeline {
                 None => log::debug!("[context] frontmost app unknown at press time"),
             }
 
+            // ── Command mode: capture selection BEFORE UI changes ─────────────
+            // Must run immediately after frontmost_app() and before set_tray_state,
+            // emit_state, overlay show, and audio start.  The overlay w.show() can
+            // alter AX focus so reading after it may return text from the overlay
+            // instead of the user's app.
+            if mode == HotkeyMode::Command {
+                self.captured_selection = command_mode::capture_selection(&self.app);
+                log::info!(
+                    "[command_mode] selection at press: {:?}",
+                    self.captured_selection.as_deref().unwrap_or("<none>")
+                );
+            }
+
             let _ = set_tray_state(&self.app, TrayState::Recording);
             emit_state(&self.app, "recording");
 
@@ -367,24 +380,16 @@ mod macos_pipeline {
             }
             drop(guard);
 
-            // ── Command mode: capture selection at press time ─────────────────
-            // Must run BEFORE the partial tick or any other I/O so the
-            // frontmost app is still focused and the selection is intact.
-            if mode == HotkeyMode::Command {
-                self.captured_selection = command_mode::capture_selection(&self.app);
-                log::info!(
-                    "[command_mode] selection at press: {:?}",
-                    self.captured_selection.as_deref().unwrap_or("<none>")
-                );
-            }
-
             // Start partial tick loop if enabled in settings.
+            // Command mode: skip the partial ticker — overlay filling with the
+            // spoken instruction is noise while the selection has already been
+            // captured.  The recording indicator is managed separately.
             let current_settings = {
                 let p = settings::app_settings_path(&self.app)
                     .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
                 settings::load_from(&p)
             };
-            if current_settings.partials_enabled {
+            if current_settings.partials_enabled && mode != HotkeyMode::Command {
                 self.partial_ticker = Some(PartialTicker::start(
                     self.app.clone(),
                     Arc::clone(&self.capture),

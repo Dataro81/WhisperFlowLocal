@@ -316,6 +316,17 @@ pub fn capture_selection(app: &tauri::AppHandle) -> Option<String> {
             return None;
         }
         Err(e) => {
+            // If Accessibility permission is not granted, synthesize_cmd_c silently
+            // no-ops and copy_selection_via_clipboard_read returns the pre-existing
+            // clipboard content as the "selection" — poisoning the Ollama prompt.
+            // Guard here: require Accessibility before falling back.
+            if !inject::is_process_trusted() {
+                log::debug!(
+                    "[command_mode] AX read failed ({e}) and Accessibility not granted; \
+                     skipping ⌘C fallback to avoid clipboard poisoning"
+                );
+                return None;
+            }
             log::debug!("[command_mode] AX read failed ({e}); trying ⌘C fallback");
         }
     }

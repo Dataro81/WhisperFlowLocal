@@ -379,6 +379,10 @@ type AXError = i32;
 const KCG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: CGEventSourceStateID = 1;
 const KCG_HID_EVENT_TAP: CGEventTapLocation = 0;
 const KAX_ERROR_SUCCESS: AXError = 0;
+/// kAXErrorNoValue (-25212): attribute exists but has no value (= nothing selected).
+const KAX_ERROR_NO_VALUE: AXError = -25212;
+/// kAXErrorAttributeUnsupported (-25205): element does not expose the attribute.
+const KAX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
 const KCF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -448,7 +452,7 @@ extern "C" {
 }
 
 
-fn is_process_trusted() -> bool {
+pub fn is_process_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
@@ -702,10 +706,23 @@ pub fn read_selected_text() -> Result<String> {
         // Get selected text attribute value (a CFStringRef).
         let mut value: *const c_void = std::ptr::null();
         let err = AXUIElementCopyAttributeValue(focused, selected_attr, &mut value);
-        if err != KAX_ERROR_SUCCESS || value.is_null() {
+        if err != KAX_ERROR_SUCCESS {
+            // kAXErrorNoValue: attribute exists but nothing is currently selected.
+            // kAXErrorAttributeUnsupported: element is AX-accessible but does not
+            // expose kAXSelectedText (e.g. password fields, canvas elements).
+            // Both are "nothing selected" — not an error; suppress ⌘C fallback.
+            if err == KAX_ERROR_NO_VALUE || err == KAX_ERROR_ATTRIBUTE_UNSUPPORTED {
+                log::debug!(
+                    "[inject] read_selected_text: nothing selected (AXError={err})"
+                );
+                return Ok(String::new());
+            }
             return Err(anyhow!(
                 "AXUIElementCopyAttributeValue(kAXSelectedText) failed: AXError={err}"
             ));
+        }
+        if value.is_null() {
+            return Ok(String::new());
         }
         let _value_guard = CfGuard(value);
 
@@ -772,6 +789,19 @@ pub fn copy_selection_via_clipboard_read(app: &AppHandle) -> Result<String> {
         .and_then(|mut cb| cb.get_text())
         .unwrap_or_default();
 
+    // Install a restore guard immediately after saving.
+    // The guard fires on every exit path — including early `?` returns below —
+    // so the user's clipboard is always restored even if ⌘C or the channel fails.
+    let previous_for_restore = previous.clone();
+    let _restore_guard = ClipboardRestoreGuard {
+        restore: Some(Box::new(move || {
+            std::thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
+            if let Ok(mut cb) = Clipboard::new() {
+                let _ = cb.set_text(&previous_for_restore);
+            }
+        })),
+    };
+
     // Settle before ⌘C so apps see a stable clipboard state.
     std::thread::sleep(Duration::from_millis(60));
 
@@ -800,11 +830,7 @@ pub fn copy_selection_via_clipboard_read(app: &AppHandle) -> Result<String> {
         .and_then(|mut cb| cb.get_text())
         .map_err(|e| anyhow!("clipboard read after ⌘C failed: {e}"))?;
 
-    // Restore the previous clipboard content.
-    if let Ok(mut cb) = Clipboard::new() {
-        let _ = cb.set_text(&previous);
-    }
-
+    // _restore_guard drops here (or on any earlier return), restoring `previous`.
     Ok(selected)
 }
 
