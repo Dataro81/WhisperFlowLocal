@@ -13,8 +13,15 @@ interface Settings {
   cleanup_prompt?: string | null;
   /** Enable clipboard-watching auto-learn for single-word corrections. */
   auto_learn: boolean;
+  /** Selected input device name; null/undefined = system default. */
+  input_device?: string | null;
   // Unknown extra fields are preserved transparently by the Rust backend.
   [key: string]: unknown;
+}
+
+interface InputDeviceInfo {
+  name: string;
+  is_default: boolean;
 }
 
 interface DictionaryEntry {
@@ -40,6 +47,7 @@ const DEFAULT_SETTINGS: Settings = {
   ollama_model: "gemma3:4b",
   ollama_url: "http://localhost:11434",
   auto_learn: true,
+  input_device: null,
 };
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
@@ -51,6 +59,7 @@ export default function App() {
 
   // ── General settings ───────────────────────────────────────────────────────
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const [status, setStatus] = useState<SaveStatus>("idle");
   const [errorMsg, setErrorMsg] = useState("");
   const [testStatus, setTestStatus] = useState<TestStatus>("idle");
@@ -72,6 +81,9 @@ export default function App() {
     invoke<Settings>("get_settings")
       .then((s) => setSettings(s))
       .catch((e) => console.error("Failed to load settings:", e));
+    invoke<InputDeviceInfo[]>("list_input_devices")
+      .then(setInputDevices)
+      .catch((e) => console.error("Failed to load input devices:", e));
   }, []);
 
   // Listen for transcript events to update the detected app/category display.
@@ -255,6 +267,26 @@ export default function App() {
             <span style={styles.fieldHint}>
               Applies immediately when saved — requires Input Monitoring permission.
             </span>
+          </label>
+
+          {/* Microphone */}
+          <label style={styles.label}>
+            Microphone
+            <select
+              value={settings.input_device ?? ""}
+              onChange={(e) => {
+                const val = e.target.value;
+                setSettings((prev) => ({ ...prev, input_device: val || null }));
+              }}
+              style={styles.input}
+            >
+              <option value="">System default</option>
+              {inputDevices.map((d) => (
+                <option key={d.name} value={d.name}>
+                  {d.name}{d.is_default ? " (system default)" : ""}
+                </option>
+              ))}
+            </select>
           </label>
 
           {/* STT model path */}
