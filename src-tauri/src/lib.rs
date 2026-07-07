@@ -1,5 +1,7 @@
+pub mod hotkey;
 pub mod settings;
 
+use hotkey::{HotkeyEvent, HotkeyManager};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
@@ -101,6 +103,42 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
+
+            // ---- Start global push-to-talk hotkey ----
+            // Load settings to get the configured hotkey string.
+            let hotkey_str = {
+                let path = settings::app_settings_path(app.handle())
+                    .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
+                settings::load_from(&path).hotkey
+            };
+
+            let app_handle = app.handle().clone();
+            match HotkeyManager::start(&hotkey_str, move |event| {
+                match &event {
+                    HotkeyEvent::PressStart => {
+                        log::info!("[hotkey] press start → Recording");
+                        let _ = set_tray_state(&app_handle, TrayState::Recording);
+                    }
+                    HotkeyEvent::PressEnd { mode } => {
+                        log::info!("[hotkey] press end (mode={:?}) → Idle", mode);
+                        let _ = set_tray_state(&app_handle, TrayState::Idle);
+                    }
+                }
+            }) {
+                Ok(manager) => {
+                    log::info!("[hotkey] push-to-talk hotkey '{}' registered", hotkey_str);
+                    app.manage(manager);
+                }
+                Err(e) => {
+                    // Non-fatal: Accessibility / Input Monitoring not yet granted.
+                    // The app still runs; the user must grant the permission and restart.
+                    log::warn!(
+                        "[hotkey] could not start hotkey listener ({}); \
+                         grant Accessibility permission and restart",
+                        e
+                    );
+                }
+            }
 
             Ok(())
         })
