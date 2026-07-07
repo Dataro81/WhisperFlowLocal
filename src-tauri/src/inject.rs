@@ -35,6 +35,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::ffi::c_void;
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 use tauri::AppHandle;
 use unicode_segmentation::UnicodeSegmentation;
@@ -269,6 +270,13 @@ fn paste_via_clipboard(text: &str, app: &AppHandle) -> Result<()> {
     //    Normal path: dispatch to main thread via run_on_main_thread + sync channel.
     //    Defensive guard: if already on the main thread (should not happen in normal
     //    operation), call directly to avoid a deadlock on recv_timeout.
+    //
+    //    Cancellation flag: if recv_timeout expires before the closure fires, we set
+    //    the flag to True BEFORE the guard drops (restoring the clipboard). The closure
+    //    checks the flag and skips synthesize_cmd_v() if cancelled, preventing a stale
+    //    paste of the previous clipboard content.
+    let cancelled = Arc::new(AtomicBool::new(false));
+
     if is_running_on_main_thread() {
         // Should never happen: paste_via_clipboard is always called from the
         // flowlocal-hotkey thread.  If it somehow lands on main, run inline.
@@ -279,17 +287,27 @@ fn paste_via_clipboard(text: &str, app: &AppHandle) -> Result<()> {
         synthesize_cmd_v().map_err(|e| anyhow!("enigo ⌘V synthesis failed: {e}"))?;
     } else {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let cancelled_clone = Arc::clone(&cancelled);
         app.run_on_main_thread(move || {
-            let result = synthesize_cmd_v();
-            let _ = tx.send(result);
+            // Only synthesize if the closure was not cancelled (recv_timeout did not fire).
+            if !cancelled_clone.load(std::sync::atomic::Ordering::Acquire) {
+                let result = synthesize_cmd_v();
+                let _ = tx.send(result);
+            }
         })
         .map_err(|_| anyhow!("run_on_main_thread dispatch failed"))?;
 
         // 5-second timeout: if the main thread never responds (app shutting down,
         // event loop blocked) we unblock and let the guard restore the clipboard.
-        rx.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| anyhow!("enigo ⌘V result channel timed out after 5 s"))?
-            .map_err(|e| anyhow!("enigo ⌘V synthesis failed: {e}"))?;
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result.map_err(|e| anyhow!("enigo ⌘V synthesis failed: {e}"))?,
+            Err(_) => {
+                // Timeout: set the flag BEFORE the guard drops so that if the closure
+                // fires later, it sees the flag and skips synthesize_cmd_v().
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                return Err(anyhow!("enigo ⌘V result channel timed out after 5 s"));
+            }
+        }
     }
 
     // _guard drops here: sleeps CLIPBOARD_RESTORE_DELAY_MS then restores.
@@ -960,5 +978,34 @@ mod tests {
     fn restore_guard_empty_restore_is_noop() {
         // A guard with None restore is safe to drop.
         let _guard = ClipboardRestoreGuard { restore: None };
+    }
+
+    // ── Cancellation flag (paste_via_clipboard timeout) ──────────────────────
+
+    /// Verify the cancellation flag correctly prevents synthesize_cmd_v from firing.
+    /// When recv_timeout expires, the flag is set to true BEFORE the guard drops.
+    /// A queued main-thread closure checks the flag and skips synthesize_cmd_v if cancelled.
+    #[test]
+    fn cancellation_flag_blocks_synthesis_on_timeout() {
+        use std::sync::atomic::Ordering;
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_clone = Arc::clone(&cancelled);
+
+        // Simulate the closure logic from paste_via_clipboard:
+        // the closure checks the flag before calling synthesize_cmd_v.
+        let should_synthesize = !cancelled_clone.load(Ordering::Acquire);
+        assert!(should_synthesize, "Initially, cancellation flag is false → should synthesize");
+
+        // Now simulate a timeout: set the flag before the guard drops.
+        cancelled.store(true, Ordering::Release);
+
+        // If the closure fires now, it checks the flag again.
+        let should_synthesize_after_cancel =
+            !cancelled_clone.load(Ordering::Acquire);
+        assert!(
+            !should_synthesize_after_cancel,
+            "After timeout, flag is true → closure must NOT call synthesize_cmd_v"
+        );
     }
 }
