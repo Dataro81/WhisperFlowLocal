@@ -67,7 +67,9 @@ Run once all permissions are granted and both Whisper and Ollama models are conf
 - [ ] **5. Dictionary term** — Settings → Dictionary tab → add "jon" → "John". Dictate "send it to jon". Verify "John" appears.
 - [ ] **6. Sub-2 s check + latency log** — After a short dictation, check Console.app (filter "FlowLocal") or stdout for a line like `[pipeline] record_ms=... stt_ms=... cleanup_ms=... inject_ms=... method=Paste`. Verify record-to-paste under ~2.5 s for a 3-second utterance (see BENCHMARKS.md for expected numbers by stage).
 - [ ] **7. Wi-Fi OFF full loop** — Disable Wi-Fi. Dictate normally. Transcription and injection must still work (STT is fully offline; cleanup calls localhost Ollama only).
-- [ ] **8. Onboarding/permissions** — Revoke Accessibility permission in System Settings → Privacy & Security → Accessibility. Relaunch app. Onboarding window appears. Grant permission. App starts hotkey without restart.
+- [ ] **8. Onboarding/permissions** — Revoke Accessibility permission in System Settings → Privacy & Security → Accessibility. Relaunch app. Onboarding window appears. Click **Request Access** — macOS shows the grant dialog and adds the app to the list automatically. Grant permission. Badges update within 1 s; app starts hotkey without restart.
+  - **Dev-build note:** A `tauri dev` build (unbundled binary at `src-tauri/target/debug/flowlocal`) may not appear in System Settings automatically. If the app is not listed after clicking Request Access, click **+**, press **⌘⇧G**, paste the binary path shown in the hint, and click Open. The same applies to Input Monitoring.
+  - **Tap-dead quirk:** If both badges show Granted but the hotkey doesn't respond, quit and relaunch — the CGEventTap requires a fresh process start after TCC state changes in some macOS versions.
 
 ## Architecture
 
