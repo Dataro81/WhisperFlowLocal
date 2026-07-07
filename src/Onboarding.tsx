@@ -431,10 +431,11 @@ const styles = {
   },
   kbd: {
     fontFamily: "inherit",
-    background: "#f0f0f0",
-    border: "1px solid #ccc",
+    background: "#2e2e2e",
+    border: "1px solid #555",
     borderRadius: 4,
     padding: "1px 5px",
     fontSize: 13,
+    color: "#fff",
   },
 } as const;
