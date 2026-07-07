@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cleanup;
+pub mod context;
 pub mod hotkey;
 #[cfg(target_os = "macos")]
 pub mod inject;

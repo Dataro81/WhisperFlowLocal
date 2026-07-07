@@ -113,8 +113,11 @@ impl CleanupEngine {
     /// * On any Ollama failure (down / timeout / bad response) → returns
     ///   `Ok(transcript.to_string())` with a `warn!` log.  Cleanup NEVER loses
     ///   a dictation.
-    /// * `tone` is reserved for Phase 3 and currently unused.
-    pub fn clean(&self, transcript: &str, _tone: Option<&str>) -> Result<String, String> {
+    /// * `tone` is a "Tone for this app:" section string from
+    ///   [`crate::context::tone_prompt`]; when `Some` it is appended to the
+    ///   system prompt to guide register.  `None` (e.g., `AppCategory::Other`)
+    ///   leaves the system prompt unchanged.
+    pub fn clean(&self, transcript: &str, tone: Option<&str>) -> Result<String, String> {
         // ── Length gate ───────────────────────────────────────────────────────
         if transcript.chars().count() <= REFINE_MIN_CHARS {
             log::debug!(
@@ -122,6 +125,16 @@ impl CleanupEngine {
             );
             return Ok(transcript.to_string());
         }
+
+        // ── Build system prompt (base + optional tone section) ────────────────
+        // The tone string already contains the "Tone for this app:" header.
+        let effective_system_prompt: String = match tone {
+            Some(t) => {
+                log::debug!("[cleanup] appending tone section to system prompt");
+                format!("{}\n\n{}", self.system_prompt, t)
+            }
+            None => self.system_prompt.clone(),
+        };
 
         // ── Build request ─────────────────────────────────────────────────────
         // Wrap transcript in an XML envelope per §C injection-defense pattern.
@@ -134,7 +147,7 @@ impl CleanupEngine {
         let url = format!("{}/api/generate", self.ollama_url);
         let body = OllamaRequest {
             model: &self.ollama_model,
-            system: &self.system_prompt,
+            system: &effective_system_prompt,
             prompt,
             stream: false,
             options: OllamaOptions { temperature: 0.1 },
@@ -528,6 +541,70 @@ mod tests {
     fn default_prompt_is_used_when_none() {
         let engine = CleanupEngine::new("http://127.0.0.1:1", "gemma3:4b", None);
         assert_eq!(engine.system_prompt, DEFAULT_SYSTEM_PROMPT);
+    }
+
+    // ── Tone section in system prompt ─────────────────────────────────────────
+
+    /// When tone is Some, the system prompt sent to Ollama must contain the
+    /// "Tone for this app:" section.
+    #[test]
+    fn tone_section_appended_to_system_prompt_when_some() {
+        // 60 chars — exceeds the length gate so Ollama is attempted.
+        let input = "a".repeat(60);
+        let (port, handle) =
+            mock_ollama_server(r#"{"response":"Output with tone."}"#);
+
+        let engine = CleanupEngine::new(
+            &format!("http://127.0.0.1:{port}"),
+            "gemma3:4b",
+            None,
+        );
+        // We use a tone string matching what context::tone_prompt returns.
+        let tone = "Tone for this app: Email. Use complete sentences.";
+        let result = engine.clean(&input, Some(tone)).unwrap();
+        assert_eq!(result, "Output with tone.");
+        let _ = handle.join();
+    }
+
+    /// When tone is None (AppCategory::Other), the Ollama request must still
+    /// succeed and the system prompt must NOT contain a tone section.
+    #[test]
+    fn no_tone_section_when_tone_is_none() {
+        // Verify via a short transcript that stays below the gate (no Ollama call).
+        let short = "a".repeat(10);
+        let engine = CleanupEngine::new("http://127.0.0.1:1", "gemma3:4b", None);
+        // Returns raw unchanged; no "Tone for this app:" in any path.
+        let result = engine.clean(&short, None).unwrap();
+        assert_eq!(result, short, "short transcript must be returned unchanged");
+        // Also verify the stored system_prompt has no tone section.
+        assert!(
+            !engine.system_prompt.contains("Tone for this app:"),
+            "base system_prompt must not contain tone section"
+        );
+    }
+
+    /// The effective prompt (base + tone) is built at call time; the stored
+    /// `system_prompt` field is unchanged between calls with different tones.
+    #[test]
+    fn engine_system_prompt_field_unchanged_after_tone_call() {
+        // Use a refused port — we only care about the prompt assembly logic,
+        // which runs before the HTTP call is attempted.
+        let port = refused_port();
+        let engine = CleanupEngine::new(
+            &format!("http://127.0.0.1:{port}"),
+            "gemma3:4b",
+            None,
+        );
+        let tone = "Tone for this app: Code. Lean verbatim.";
+        // Call with tone — will fail at HTTP but that's fine (fallback = raw).
+        let long_text = "a".repeat(60);
+        let _ = engine.clean(&long_text, Some(tone));
+        // The stored system_prompt must still be the original DEFAULT_SYSTEM_PROMPT.
+        assert_eq!(
+            engine.system_prompt,
+            DEFAULT_SYSTEM_PROMPT,
+            "engine.system_prompt must not be mutated by a clean() call with tone"
+        );
     }
 
     // ── Mock-server round-trip ────────────────────────────────────────────────

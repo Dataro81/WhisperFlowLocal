@@ -81,16 +81,52 @@ RIGHT-⌘ hold/release
                                   inject.rs (Cmd+V / AX)
 ```
 
-Events emitted to the UI: `flowlocal://state`, `flowlocal://permissions`, `flowlocal://transcript`.
+Events emitted to the UI: `flowlocal://state`, `flowlocal://permissions`, `flowlocal://transcript` (includes `bundle_id` + `category` as of Phase 3).
+
+## Per-app context awareness (Phase 3 / Task 5.1)
+
+FlowLocal detects the frontmost application at hotkey PRESS time and adjusts the
+LLM cleanup tone accordingly.  Bundle ID only — no window titles, no screenshots.
+
+| Category | Apps | LLM guidance |
+|----------|------|--------------|
+| Email | Mail, Outlook, Spark | Complete sentences, greeting/sign-off preserved, professional punctuation |
+| WorkChat | Slack, Teams | Concise, sentence case, light punctuation, no salutations |
+| PersonalChat | Messages, WhatsApp, Telegram, Discord | Casual, contractions OK, minimal punctuation |
+| Code | Xcode, VS Code, Cursor, JetBrains, Terminal, iTerm, Ghostty, Warp | Verbatim-leaning, no identifier reformatting, no smart quotes |
+| Other | Everything else | Neutral default cleanup |
+
+### Overriding categories
+
+Add an `app_categories` object to `settings.json`
+(`~/Library/Application Support/FlowLocal/settings.json`):
+
+```json
+{
+  "app_categories": {
+    "com.yourcompany.internalchat": "WorkChat",
+    "com.example.customeditor": "Code"
+  }
+}
+```
+
+Valid values: `"Email"`, `"WorkChat"`, `"PersonalChat"`, `"Code"`, `"Other"`.
+
+> **Phase 5 note**: A visual category-override editor in the Settings window
+> (bundle ID → category dropdown) is deferred to Phase 5 polish.  The
+> `app_categories` field is fully wired; edit `settings.json` directly for now.
 
 ## Current status
 
-**Phase 1 complete** (pending live human verification):
+**Phases 1–3 (Task 5.1) complete:**
 - Menu bar app, no Dock icon
 - Push-to-talk hotkey via CGEventTap
 - Local STT with whisper.cpp + Metal
 - Text injection via Cmd+V paste
 - Permission onboarding with deferred hotkey init
 - Pipeline state machine with per-stage latency logging
+- Ollama LLM cleanup pass with configurable model
+- Live partial transcription overlay (base.en tick)
+- Per-app context awareness: bundle-ID → tone category at press time
 
-Phases 2–4 (LLM cleanup, multi-model support, preferences sync) are upcoming.
+Phases 4–5 (multi-model A/B, preferences UI polish) are upcoming.

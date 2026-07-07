@@ -38,6 +38,10 @@ fn default_paste_averse_apps() -> Vec<String> {
     Vec::new()
 }
 
+fn default_app_categories() -> HashMap<String, String> {
+    HashMap::new()
+}
+
 fn default_partials_enabled() -> bool {
     true
 }
@@ -90,6 +94,17 @@ pub struct Settings {
     #[serde(default = "default_paste_averse_apps")]
     pub paste_averse_apps: Vec<String>,
 
+    /// User-defined bundle ID → category overrides for per-app context awareness.
+    ///
+    /// Keys are bundle IDs (e.g., `"com.myapp.bundle"`), values are category
+    /// strings: `"Email"`, `"WorkChat"`, `"PersonalChat"`, `"Code"`, `"Other"`.
+    /// These override the built-in default map in [`crate::context::categorize`].
+    ///
+    /// Full editor UI deferred to Phase 5 polish; edit `settings.json` directly
+    /// or see the README for the file location.
+    #[serde(default = "default_app_categories")]
+    pub app_categories: HashMap<String, String>,
+
     /// Custom system prompt for the Ollama cleanup pass.
     /// `None` → use the built-in default prompt from `cleanup::DEFAULT_SYSTEM_PROMPT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +138,7 @@ impl Default for Settings {
             cleanup_prompt: None,
             partials_enabled: default_partials_enabled(),
             partial_model_path: default_partial_model_path(),
+            app_categories: default_app_categories(),
             extra: HashMap::new(),
         }
     }
@@ -208,6 +224,7 @@ mod tests {
             cleanup_prompt: Some("custom prompt".to_string()),
             partials_enabled: false,
             partial_model_path: "/tmp/base.en.bin".to_string(),
+            app_categories: HashMap::new(),
             extra: HashMap::new(),
         };
 

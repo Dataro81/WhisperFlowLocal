@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 // Mirror of the Rust Settings struct.
 interface Settings {
@@ -12,6 +13,13 @@ interface Settings {
   cleanup_prompt?: string | null;
   // Unknown extra fields are preserved transparently by the Rust backend;
   // the JS layer doesn't need to know about them.
+  [key: string]: unknown;
+}
+
+// Subset of TranscriptEvent we care about for displaying app context.
+interface TranscriptEvent {
+  bundle_id?: string;
+  category: string;
   [key: string]: unknown;
 }
 
@@ -32,6 +40,8 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState("");
   const [testStatus, setTestStatus] = useState<TestStatus>("idle");
   const [testMsg, setTestMsg] = useState("");
+  // Last detected app context (from the most recent dictation transcript event).
+  const [detectedContext, setDetectedContext] = useState<{ bundle_id?: string; category: string } | null>(null);
 
   // Load settings on mount.
   useEffect(() => {
@@ -41,6 +51,18 @@ export default function App() {
         console.error("Failed to load settings:", e);
         // Use JS defaults — app still usable.
       });
+  }, []);
+
+  // Listen for transcript events to update the detected app/category display.
+  // The transcript event includes bundle_id + category (see ARCHITECTURE.md).
+  useEffect(() => {
+    const unlisten = listen<TranscriptEvent>("flowlocal://transcript", (event) => {
+      const { bundle_id, category } = event.payload;
+      setDetectedContext({ bundle_id, category });
+    });
+    return () => {
+      unlisten.then((f) => f());
+    };
   }, []);
 
   function handleChange(
@@ -143,6 +165,20 @@ export default function App() {
           />
         </label>
 
+        {/* Detected app context (read-only; captured at hotkey press time) */}
+        <div style={styles.contextRow}>
+          <span style={styles.contextLabel}>Detected app (last dictation)</span>
+          <span style={styles.contextValue}>
+            {detectedContext
+              ? `${detectedContext.bundle_id ?? "(unknown)"} — ${detectedContext.category}`
+              : "Not yet detected — dictate to detect"}
+          </span>
+          <span style={styles.contextHint}>
+            Captured at hotkey press time. Override categories via{" "}
+            <code>app_categories</code> in settings.json.
+          </span>
+        </div>
+
         {/* Test Ollama connection */}
         <div style={styles.testRow}>
           <button
@@ -236,6 +272,32 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 12,
+  },
+  contextRow: {
+    display: "flex",
+    flexDirection: "column" as const,
+    gap: 4,
+    padding: "10px 12px",
+    borderRadius: 8,
+    background: "rgba(0,0,0,0.04)",
+    border: "1px solid rgba(0,0,0,0.08)",
+  },
+  contextLabel: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: "#8e8e93",
+    textTransform: "uppercase" as const,
+    letterSpacing: 0.5,
+  },
+  contextValue: {
+    fontSize: 13,
+    fontWeight: 500,
+    fontFamily: "monospace",
+    wordBreak: "break-all" as const,
+  },
+  contextHint: {
+    fontSize: 11,
+    color: "#8e8e93",
   },
   testBtn: {
     padding: "7px 14px",

@@ -37,6 +37,13 @@ pub struct TranscriptEvent {
     pub stt_ms: u128,
     /// Milliseconds spent on LLM cleanup (0 when cleanup is disabled or skipped).
     pub cleanup_ms: u128,
+    /// Bundle ID of the frontmost app at hotkey press time.
+    /// `None` when detection was unavailable (non-macOS or NSWorkspace returned nil).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// App category string derived from `bundle_id` via `context::categorize`.
+    /// One of: `"Email"`, `"WorkChat"`, `"PersonalChat"`, `"Code"`, `"Other"`.
+    pub category: String,
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -144,7 +151,7 @@ pub use macos_pipeline::Pipeline;
 #[cfg(target_os = "macos")]
 mod macos_pipeline {
     use super::{PipelineStateMachine, TranscriptEvent};
-    use crate::{audio::AudioCapture, cleanup, inject, set_tray_state, settings, stt, TrayState};
+    use crate::{audio::AudioCapture, cleanup, context, inject, set_tray_state, settings, stt, TrayState};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -263,6 +270,13 @@ mod macos_pipeline {
         capture: Arc<Mutex<Option<AudioCapture>>>,
         /// Active partial tick loop; `None` when idle or partials are disabled.
         partial_ticker: Option<PartialTicker>,
+        /// Frontmost app captured at hotkey PRESS time.
+        ///
+        /// Captured before the hotkey's own window can steal focus.
+        /// This is the intended paste target and determines the tone category
+        /// for the LLM cleanup pass.  Cleared at the start of each dictation
+        /// so stale context never bleeds into a new session.
+        captured_app: Option<context::AppInfo>,
     }
 
     impl Pipeline {
@@ -272,6 +286,7 @@ mod macos_pipeline {
                 app,
                 capture,
                 partial_ticker: None,
+                captured_app: None,
             }
         }
 
@@ -280,6 +295,20 @@ mod macos_pipeline {
             if self.sm.on_press_start().is_none() {
                 return;
             }
+
+            // ── Capture frontmost app FIRST ───────────────────────────────────
+            // Must run before any UI change (tray icon, overlay) that might
+            // steal focus.  This is the paste target app for this dictation.
+            self.captured_app = context::frontmost_app();
+            match &self.captured_app {
+                Some(info) => log::info!(
+                    "[context] frontmost at press: {:?} ({})",
+                    info.name,
+                    info.bundle_id
+                ),
+                None => log::debug!("[context] frontmost app unknown at press time"),
+            }
+
             let _ = set_tray_state(&self.app, TrayState::Recording);
             emit_state(&self.app, "recording");
 
@@ -374,6 +403,28 @@ mod macos_pipeline {
                 settings::load_from(&p)
             };
 
+            // ── Resolve app context captured at press time ────────────────────
+            // Determine tone prompt from the captured frontmost app.
+            // `bundle_id_opt` and `category_str` are included in the transcript event.
+            let (bundle_id_opt, category_str, tone) =
+                if let Some(ref info) = self.captured_app {
+                    let category =
+                        context::categorize(&info.bundle_id, &current_settings.app_categories);
+                    let tone = context::tone_prompt(category);
+                    log::info!(
+                        "[context] bundle_id={} category={:?}",
+                        info.bundle_id,
+                        category
+                    );
+                    (
+                        Some(info.bundle_id.clone()),
+                        category.as_str().to_string(),
+                        tone,
+                    )
+                } else {
+                    (None, context::AppCategory::Other.as_str().to_string(), None)
+                };
+
             // STT.
             let stt = self.app.state::<stt::SttState>();
             let stt_start = std::time::Instant::now();
@@ -410,6 +461,8 @@ mod macos_pipeline {
                         record_ms,
                         stt_ms,
                         cleanup_ms: 0,
+                        bundle_id: bundle_id_opt,
+                        category: category_str,
                     },
                 );
                 self.back_to_idle();
@@ -427,7 +480,7 @@ mod macos_pipeline {
                 );
                 let cleanup_start = std::time::Instant::now();
                 let cleaned = engine
-                    .clean(&transcript, None)
+                    .clean(&transcript, tone)
                     .unwrap_or_else(|e| {
                         log::warn!("[cleanup] error ({}); using raw transcript", e);
                         transcript.clone()
@@ -442,7 +495,7 @@ mod macos_pipeline {
 
             log::info!("[pipeline] cleaned: {cleaned:?}");
 
-            // Emit structured transcript event.
+            // Emit structured transcript event (includes bundle_id + category per ARCHITECTURE.md).
             emit_transcript(
                 &self.app,
                 TranscriptEvent {
@@ -451,6 +504,8 @@ mod macos_pipeline {
                     record_ms,
                     stt_ms,
                     cleanup_ms,
+                    bundle_id: bundle_id_opt,
+                    category: category_str,
                 },
             );
 

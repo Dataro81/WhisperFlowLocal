@@ -140,12 +140,13 @@ pub fn insert_text(app: &AppHandle, text: &str) -> Result<InjectionMethod> {
     };
 
     // Detect paste-averse apps via frontmost bundle ID.
+    // Uses context::frontmost_app() — single NSWorkspace call site per codebase.
     let paste_averse = if settings.paste_averse_apps.is_empty() {
         false
     } else {
-        frontmost_bundle_id()
-            .map(|bid| {
-                let bid_lower = bid.to_lowercase();
+        crate::context::frontmost_app()
+            .map(|info| {
+                let bid_lower = info.bundle_id.to_lowercase();
                 settings
                     .paste_averse_apps
                     .iter()
@@ -160,21 +161,6 @@ pub fn insert_text(app: &AppHandle, text: &str) -> Result<InjectionMethod> {
 
     let probe = MacosProbe { app: app.clone() };
     insert_text_with_probe(text, paste_averse, &probe)
-}
-
-// ── Frontmost bundle-ID lookup ────────────────────────────────────────────────
-
-/// Return the bundle identifier of the frontmost (key) application, or `None`
-/// if the workspace query fails (e.g., no focused app, Accessibility absent).
-///
-/// Uses `NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier`
-/// via the `objc2-app-kit` crate bindings.
-pub(crate) fn frontmost_bundle_id() -> Option<String> {
-    use objc2_app_kit::NSWorkspace;
-    let ws = NSWorkspace::sharedWorkspace();
-    let app = ws.frontmostApplication()?;
-    let bid = app.bundleIdentifier()?;
-    Some(bid.to_string())
 }
 
 // ── macOS production probe ────────────────────────────────────────────────────
