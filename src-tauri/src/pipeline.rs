@@ -548,6 +548,29 @@ mod macos_pipeline {
                         "[pipeline] record_ms={record_ms} stt_ms={stt_ms} \
                          cleanup_ms={cleanup_ms} inject_ms={inject_ms} method={method:?}"
                     );
+
+                    // ── Auto-learn watcher ────────────────────────────────
+                    // Spawn only on successful injection; clipboard-restore is
+                    // already complete when insert_text returns.  The watcher
+                    // runs on its own thread and stops when the generation
+                    // counter changes (next hotkey press) or after 30 s.
+                    if current_settings.auto_learn && !cleaned.is_empty() {
+                        let text_injected = cleaned.clone();
+                        let current_gen = self.generation.load(Ordering::Relaxed);
+                        let gen_arc = Arc::clone(&self.generation);
+                        let app_clone = self.app.clone();
+                        std::thread::Builder::new()
+                            .name("flowlocal-autolearn".into())
+                            .spawn(move || {
+                                dictionary::auto_learn_watch(
+                                    app_clone,
+                                    text_injected,
+                                    gen_arc,
+                                    current_gen,
+                                );
+                            })
+                            .ok();
+                    }
                 }
                 Err(e) => {
                     let inject_ms = inject_start.elapsed().as_millis();
@@ -557,28 +580,6 @@ mod macos_pipeline {
                          cleanup_ms={cleanup_ms} inject_ms={inject_ms} method=failed"
                     );
                 }
-            }
-
-            // ── Auto-learn watcher ────────────────────────────────────────
-            // Spawn post-injection clipboard watcher when auto_learn is enabled.
-            // The watcher runs on its own thread and stops when the generation
-            // counter changes (next hotkey press) or after 30 s.
-            if current_settings.auto_learn && !cleaned.is_empty() {
-                let text_injected = cleaned.clone();
-                let current_gen = self.generation.load(Ordering::Relaxed);
-                let gen_arc = Arc::clone(&self.generation);
-                let app_clone = self.app.clone();
-                std::thread::Builder::new()
-                    .name("flowlocal-autolearn".into())
-                    .spawn(move || {
-                        dictionary::auto_learn_watch(
-                            app_clone,
-                            text_injected,
-                            gen_arc,
-                            current_gen,
-                        );
-                    })
-                    .ok();
             }
 
             self.back_to_idle();

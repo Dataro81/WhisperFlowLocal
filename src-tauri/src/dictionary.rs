@@ -85,7 +85,9 @@ impl DictionaryState {
                 enabled    INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT    NOT NULL DEFAULT (datetime('now')),
                 source     TEXT    NOT NULL DEFAULT 'manual'
-            );",
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_learned_wrong
+                ON entries(LOWER(wrong)) WHERE source = 'learned';",
         )?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -262,11 +264,17 @@ pub fn extract_word_pair(inserted: &str, copied: &str) -> Option<(String, String
 ///
 /// Called after each successful injection (from `pipeline::Pipeline::on_press_end`).
 /// The thread:
-/// 1. Polls the clipboard every 2 s for up to 30 s.
-/// 2. Stops early when `generation` changes (new hotkey press detected).
-/// 3. Records a `learned` suggestion row (enabled=0) when [`extract_word_pair`]
-///    finds exactly one word diff between `inserted` and the clipboard text.
-/// 4. Exits immediately after recording the first suggestion.
+/// 1. Captures a **baseline** clipboard snapshot immediately (post-restore) so
+///    the pre-injection content the user had on their clipboard is never mistaken
+///    for a user correction.
+/// 2. Polls the clipboard every 2 s for up to 30 s.
+/// 3. Stops early when `generation` changes (new hotkey press detected).
+/// 4. Skips polls whose content equals `baseline` or `inserted` — only a change
+///    *away* from baseline counts as a user copy.
+/// 5. Records a `learned` suggestion row (enabled=0) when [`extract_word_pair`]
+///    finds exactly one word diff between `inserted` and the clipboard text,
+///    provided no enabled entry already covers the same `wrong` (case-insensitive).
+/// 6. Exits immediately after recording the first suggestion.
 ///
 /// The `DictionaryState` is accessed via `app.state()` — the watcher holds
 /// the `AppHandle` for this purpose.
@@ -283,7 +291,16 @@ pub fn auto_learn_watch(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let poll_interval = std::time::Duration::from_secs(2);
 
-    // Allow the app to finish writing the clipboard before first poll.
+    // Capture baseline immediately (clipboard has already been restored to the
+    // pre-injection content by the time insert_text returns and we are spawned).
+    // Any poll that matches this value is the restored clipboard — not a user copy.
+    let baseline = Clipboard::new()
+        .and_then(|mut cb| cb.get_text())
+        .unwrap_or_default();
+    log::debug!("[autolearn] baseline clipboard: {:?}", &baseline);
+
+    // Allow the target app time to observe and finish using the clipboard
+    // before we start watching.
     std::thread::sleep(poll_interval);
 
     loop {
@@ -307,6 +324,13 @@ pub fn auto_learn_watch(
             }
         };
 
+        // Ignore if clipboard still holds the pre-injection baseline content
+        // (restored by inject.rs) — this is the primary false-positive guard.
+        if copied.trim() == baseline.trim() {
+            std::thread::sleep(poll_interval);
+            continue;
+        }
+
         // Ignore if clipboard still holds exactly what we injected.
         if copied.trim() == inserted.trim() {
             std::thread::sleep(poll_interval);
@@ -318,8 +342,30 @@ pub fn auto_learn_watch(
             log::info!("[autolearn] suggestion detected: {wrong:?} → {right:?}");
             let dict_state = app.state::<DictionaryState>();
             let conn = dict_state.0.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Skip if an enabled entry (manual or learned) already covers this
+            // wrong word (case-insensitive) — avoids shadowing accepted entries.
+            let already_covered: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM entries \
+                     WHERE LOWER(wrong) = LOWER(?1) AND enabled = 1",
+                    params![wrong],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+
+            if already_covered {
+                log::debug!(
+                    "[autolearn] skipping {wrong:?} — already covered by an enabled entry"
+                );
+                return;
+            }
+
+            // INSERT OR IGNORE: the UNIQUE index on LOWER(wrong)/source='learned'
+            // silently discards exact duplicate learned rows.
             if let Err(e) = conn.execute(
-                "INSERT INTO entries (wrong, right, enabled, source) \
+                "INSERT OR IGNORE INTO entries (wrong, right, enabled, source) \
                  VALUES (?1, ?2, 0, 'learned')",
                 params![wrong, right],
             ) {
@@ -637,6 +683,7 @@ mod tests {
 
     fn temp_db() -> DictionaryState {
         // Use an in-memory DB so tests don't leave files on disk.
+        // Schema must stay in sync with DictionaryState::open.
         let conn = Connection::open_in_memory().expect("in-memory DB");
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries (
@@ -646,9 +693,11 @@ mod tests {
                 enabled    INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT    NOT NULL DEFAULT (datetime('now')),
                 source     TEXT    NOT NULL DEFAULT 'manual'
-            );",
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_learned_wrong
+                ON entries(LOWER(wrong)) WHERE source = 'learned';",
         )
-        .expect("create table");
+        .expect("create table + index");
         DictionaryState(Mutex::new(conn))
     }
 
@@ -760,5 +809,166 @@ mod tests {
 
         let entries = state.get_enabled_entries();
         assert_eq!(entries.len(), 2);
+    }
+
+    // ── F1: baseline-skip decision logic ─────────────────────────────────────
+    //
+    // The watcher must ignore clipboard content that equals the baseline (the
+    // pre-injection clipboard restored by inject.rs) so it is never mistaken for
+    // a user correction.  These tests exercise the pure comparison predicates
+    // used inside auto_learn_watch.
+
+    /// Simulate the key skip decision: copied == baseline → no suggestion.
+    #[test]
+    fn autolearn_skip_when_copied_equals_baseline() {
+        let inserted = "let's meet Monday";
+        let baseline = "let's meet Friday"; // pre-injection clipboard, now restored
+        let copied = "let's meet Friday"; // first poll sees the restored clipboard
+
+        // The watcher skips this poll — copied matches baseline.
+        let should_skip = copied.trim() == baseline.trim();
+        assert!(
+            should_skip,
+            "poll matching baseline must be skipped to avoid false suggestions"
+        );
+
+        // No word pair should be extracted from a skipped poll.
+        // (In the watcher this branch never reaches extract_word_pair.)
+        // Verify that if it *did* reach it, the pair would look like a false positive.
+        let pair = extract_word_pair(inserted, copied);
+        assert_eq!(
+            pair,
+            Some(("Monday".to_string(), "Friday".to_string())),
+            "confirm this would have been a false suggestion without the baseline guard"
+        );
+    }
+
+    /// Copied equals inserted → existing skip still works alongside baseline skip.
+    #[test]
+    fn autolearn_skip_when_copied_equals_inserted() {
+        let inserted = "let's meet Monday";
+        let baseline = "let's meet Friday";
+        let copied = "let's meet Monday"; // clipboard still holds the injected text
+
+        let skip_baseline = copied.trim() == baseline.trim();
+        let skip_inserted = copied.trim() == inserted.trim();
+        assert!(!skip_baseline, "not matching baseline");
+        assert!(skip_inserted, "must skip when copied == inserted");
+    }
+
+    /// A genuine user correction (different from both baseline and inserted)
+    /// produces a suggestion.
+    #[test]
+    fn autolearn_genuine_correction_not_skipped() {
+        let inserted = "let's meet Monday";
+        let baseline = "let's meet Friday";
+        let copied = "let's meet Tuesday"; // user corrected Monday → Tuesday
+
+        let skip_baseline = copied.trim() == baseline.trim();
+        let skip_inserted = copied.trim() == inserted.trim();
+        assert!(!skip_baseline, "not matching baseline — should not skip");
+        assert!(!skip_inserted, "not matching inserted — should not skip");
+
+        let pair = extract_word_pair(inserted, copied);
+        assert_eq!(
+            pair,
+            Some(("Monday".to_string(), "Tuesday".to_string())),
+            "genuine correction must produce a word pair"
+        );
+    }
+
+    // ── F2: suggestion dedup ──────────────────────────────────────────────────
+
+    /// Inserting the same learned pair twice must yield exactly one row
+    /// (INSERT OR IGNORE + UNIQUE INDEX).
+    #[test]
+    fn autolearn_dedup_same_pair_twice_yields_one_row() {
+        let state = temp_db();
+        let conn = state.0.lock().unwrap();
+
+        // First insert succeeds.
+        conn.execute(
+            "INSERT OR IGNORE INTO entries (wrong, right, enabled, source) \
+             VALUES ('monday', 'Monday', 0, 'learned')",
+            [],
+        )
+        .unwrap();
+
+        // Second insert of the same wrong (case-insensitive) is silently ignored.
+        conn.execute(
+            "INSERT OR IGNORE INTO entries (wrong, right, enabled, source) \
+             VALUES ('Monday', 'MONDAY', 0, 'learned')",
+            [],
+        )
+        .unwrap();
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE source = 'learned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "duplicate learned rows must be deduplicated");
+    }
+
+    /// When an enabled manual/learned entry already covers the wrong word
+    /// (case-insensitive), the watcher should not insert a new row.
+    /// This test verifies the pre-insert coverage check.
+    #[test]
+    fn autolearn_skip_when_enabled_entry_already_covers_wrong() {
+        let state = temp_db();
+        let wrong = "monday";
+
+        // Simulate an existing enabled manual entry.
+        {
+            let conn = state.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO entries (wrong, right, enabled, source) \
+                 VALUES ('Monday', 'Monday', 1, 'manual')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Simulate the pre-insert coverage check used in auto_learn_watch.
+        let conn = state.0.lock().unwrap();
+        let already_covered: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries \
+                 WHERE LOWER(wrong) = LOWER(?1) AND enabled = 1",
+                params![wrong],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        assert!(
+            already_covered,
+            "enabled manual entry must block a learned suggestion for the same wrong word"
+        );
+
+        // Verify that, without the guard, an INSERT OR IGNORE would still add a
+        // row (because manual != learned so the unique index doesn't block it).
+        // This confirms the guard is necessary, not redundant.
+        conn.execute(
+            "INSERT OR IGNORE INTO entries (wrong, right, enabled, source) \
+             VALUES (?1, 'somecorrection', 0, 'learned')",
+            params![wrong],
+        )
+        .unwrap();
+
+        let learned_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE source = 'learned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            learned_count, 1,
+            "INSERT OR IGNORE alone does not block learned row when manual entry exists; \
+             the coverage check is required"
+        );
     }
 }
