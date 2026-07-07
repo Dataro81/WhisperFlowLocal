@@ -1,10 +1,15 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import Onboarding from "./Onboarding";
 import "./index.css";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+const windowLabel = getCurrentWebviewWindow().label;
+
+const root = document.getElementById("root") as HTMLElement;
+ReactDOM.createRoot(root).render(
   <React.StrictMode>
-    <App />
+    {windowLabel === "onboarding" ? <Onboarding /> : <App />}
   </React.StrictMode>
 );

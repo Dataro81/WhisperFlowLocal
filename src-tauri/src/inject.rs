@@ -445,12 +445,8 @@ extern "C" {
         attribute: *const c_void, // CFStringRef
         value: *const c_void,    // CFTypeRef
     ) -> AXError;
-
-    // Attribute name constants (CFStringRef statics in the framework).
-    static kAXFocusedUIElementAttribute: *const c_void;
-    static kAXSelectedTextAttribute: *const c_void;
-    static kAXValueAttribute: *const c_void;
 }
+
 
 fn is_process_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
@@ -515,11 +511,18 @@ fn ax_insert_text(text: &str) -> Result<()> {
         }
         let _sw_guard = CfGuard(system_wide);
 
+        // kAXFocusedUIElementAttribute / kAXSelectedTextAttribute / kAXValueAttribute
+        // are CFSTR macros (not exported symbols) — create the CFStrings inline so
+        // this compiles on all macOS SDK versions without needing HIServices statics.
+        let (focused_attr, _fa_guard) = create_cfstring("AXFocusedUIElement")?;
+        let (selected_attr, _sa_guard) = create_cfstring("AXSelectedText")?;
+        let (value_attr, _va_guard) = create_cfstring("AXValue")?;
+
         // 2. Focused element.
         let mut focused: *const c_void = std::ptr::null();
         let err = AXUIElementCopyAttributeValue(
             system_wide,
-            kAXFocusedUIElementAttribute,
+            focused_attr,
             &mut focused,
         );
         if err != KAX_ERROR_SUCCESS || focused.is_null() {
@@ -534,7 +537,7 @@ fn ax_insert_text(text: &str) -> Result<()> {
         let (text_cfstr, _text_guard) = create_cfstring(text)?;
 
         // 4a. Try kAXSelectedTextAttribute (inserts at selection/caret).
-        let err = AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, text_cfstr);
+        let err = AXUIElementSetAttributeValue(focused, selected_attr, text_cfstr);
         if err == KAX_ERROR_SUCCESS {
             log::debug!("[inject] AX: inserted via kAXSelectedTextAttribute");
             return Ok(());
@@ -546,7 +549,7 @@ fn ax_insert_text(text: &str) -> Result<()> {
         );
 
         // 4b. Fallback: kAXValueAttribute (replaces entire field value).
-        let err = AXUIElementSetAttributeValue(focused, kAXValueAttribute, text_cfstr);
+        let err = AXUIElementSetAttributeValue(focused, value_attr, text_cfstr);
         if err == KAX_ERROR_SUCCESS {
             log::debug!("[inject] AX: inserted via kAXValueAttribute (fallback)");
             return Ok(());

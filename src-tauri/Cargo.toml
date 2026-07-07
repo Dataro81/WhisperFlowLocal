@@ -49,6 +49,7 @@ arboard = "3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
 objc2-foundation = "0.3"
+tauri-plugin-macos-permissions = "2.3"
 
 [profile.release]
 lto = true
