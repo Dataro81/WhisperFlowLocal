@@ -46,6 +46,7 @@ export default function Onboarding() {
     accessibility: false,
     input_monitoring: false,
   });
+  const [appBinaryPath, setAppBinaryPath] = useState<string>("");
 
   // Load permissions on mount and poll every second.
   useEffect(() => {
@@ -62,6 +63,11 @@ export default function Onboarding() {
 
     // Initial fetch.
     fetchPerms();
+
+    // Fetch binary path once for the dev-build ⌘⇧G hint.
+    invoke<string>("get_app_binary_path")
+      .then((p) => { if (!cancelled) setAppBinaryPath(p); })
+      .catch(() => {}); // non-fatal
 
     // Poll every 1 second.
     const interval = setInterval(fetchPerms, 1_000);
@@ -114,6 +120,36 @@ export default function Onboarding() {
     }
   }
 
+  /** Trigger the macOS Accessibility TCC prompt (auto-lists the binary too). */
+  async function requestAccessibility() {
+    try {
+      await invoke("request_accessibility_permission");
+    } catch (e) {
+      console.error("request_accessibility_permission failed:", e);
+    }
+    try {
+      const p = await invoke<PermissionStatus>("get_permissions");
+      setPerms(p);
+    } catch (e) {
+      console.error("get_permissions failed:", e);
+    }
+  }
+
+  /** Trigger the macOS Input Monitoring TCC prompt (auto-lists the binary too). */
+  async function requestInputMonitoring() {
+    try {
+      await invoke("request_input_monitoring_permission");
+    } catch (e) {
+      console.error("request_input_monitoring_permission failed:", e);
+    }
+    try {
+      const p = await invoke<PermissionStatus>("get_permissions");
+      setPerms(p);
+    } catch (e) {
+      console.error("get_permissions failed:", e);
+    }
+  }
+
   if (allGranted) {
     return (
       <div style={styles.container}>
@@ -143,51 +179,86 @@ export default function Onboarding() {
       <div style={styles.cardList}>
         {CARDS.map((card) => {
           const granted = perms[card.key];
+          const needsHint =
+            !granted &&
+            (card.kind === "accessibility" || card.kind === "input_monitoring");
           return (
-            <div key={card.kind} style={styles.card}>
-              <div style={styles.cardLeft}>
-                <span style={styles.cardIcon}>{card.icon}</span>
-                <div style={styles.cardText}>
-                  <div style={styles.cardName}>{card.name}</div>
-                  <div style={styles.cardWhy}>{card.why}</div>
+            <div
+              key={card.kind}
+              style={{
+                ...styles.card,
+                ...(needsHint ? styles.cardWithHint : {}),
+              }}
+            >
+              {/* Top row: icon+text on the left, badge+buttons on the right */}
+              <div style={styles.cardRow}>
+                <div style={styles.cardLeft}>
+                  <span style={styles.cardIcon}>{card.icon}</span>
+                  <div style={styles.cardText}>
+                    <div style={styles.cardName}>{card.name}</div>
+                    <div style={styles.cardWhy}>{card.why}</div>
+                  </div>
+                </div>
+                <div style={styles.cardRight}>
+                  <span
+                    style={{
+                      ...styles.badge,
+                      ...(granted ? styles.badgeGranted : styles.badgeMissing),
+                    }}
+                  >
+                    {granted ? "Granted" : "Missing"}
+                  </span>
+                  {!granted && card.kind === "microphone" && (
+                    <>
+                      {/* Trigger the native TCC prompt first; fall back to
+                          System Settings if the user dismissed or it was already shown. */}
+                      <button style={styles.primaryBtn} onClick={requestMicrophone}>
+                        Request Access
+                      </button>
+                      <button
+                        style={styles.openBtn}
+                        onClick={() => openSettings(card.kind)}
+                      >
+                        Open Settings
+                      </button>
+                    </>
+                  )}
+                  {!granted && card.kind === "accessibility" && (
+                    <>
+                      <button style={styles.primaryBtn} onClick={requestAccessibility}>
+                        Request Access
+                      </button>
+                      <button
+                        style={styles.openBtn}
+                        onClick={() => openSettings(card.kind)}
+                      >
+                        Open Settings
+                      </button>
+                    </>
+                  )}
+                  {!granted && card.kind === "input_monitoring" && (
+                    <>
+                      <button style={styles.primaryBtn} onClick={requestInputMonitoring}>
+                        Request Access
+                      </button>
+                      <button
+                        style={styles.openBtn}
+                        onClick={() => openSettings(card.kind)}
+                      >
+                        Open Settings
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
-              <div style={styles.cardRight}>
-                <span
-                  style={{
-                    ...styles.badge,
-                    ...(granted ? styles.badgeGranted : styles.badgeMissing),
-                  }}
-                >
-                  {granted ? "Granted" : "Missing"}
-                </span>
-                {!granted && card.kind === "microphone" && (
-                  <>
-                    {/* Trigger the native TCC prompt first; fall back to
-                        System Settings if the user dismissed or it was already shown. */}
-                    <button
-                      style={styles.openBtn}
-                      onClick={requestMicrophone}
-                    >
-                      Request Access
-                    </button>
-                    <button
-                      style={styles.openBtn}
-                      onClick={() => openSettings(card.kind)}
-                    >
-                      Open Settings
-                    </button>
-                  </>
-                )}
-                {!granted && card.kind !== "microphone" && (
-                  <button
-                    style={styles.openBtn}
-                    onClick={() => openSettings(card.kind)}
-                  >
-                    Open Settings
-                  </button>
-                )}
-              </div>
+              {/* Hint row (dev-build path guidance) — only when Missing */}
+              {needsHint && (
+                <div style={styles.hint}>
+                  Enable "flowlocal" in the list. Not listed? Click +, press{" "}
+                  <kbd style={styles.kbd}>⌘⇧G</kbd>, and add:{" "}
+                  <code style={styles.hintPath}>{appBinaryPath || "…"}</code>
+                </div>
+              )}
             </div>
           );
         })}
@@ -228,12 +299,21 @@ const styles = {
   },
   card: {
     display: "flex" as const,
-    alignItems: "center",
-    justifyContent: "space-between",
+    flexDirection: "column" as const,
     padding: "12px 14px",
     borderRadius: 10,
     border: "1px solid #e0e0e0",
     background: "transparent",
+    gap: 8,
+  },
+  cardWithHint: {
+    // No additional overrides needed — card is already column flex.
+    // This object is spread when needsHint is true to allow future theming.
+  },
+  cardRow: {
+    display: "flex" as const,
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 12,
   },
   cardLeft: {
@@ -291,6 +371,28 @@ const styles = {
     fontWeight: 500,
     cursor: "pointer",
     color: "inherit",
+  },
+  primaryBtn: {
+    padding: "5px 10px",
+    borderRadius: 7,
+    border: "1px solid #0a7aff",
+    background: "#0a7aff",
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: "pointer",
+    color: "#fff",
+  },
+  hint: {
+    fontSize: 11,
+    color: "#888",
+    lineHeight: 1.5,
+    paddingTop: 2,
+  },
+  hintPath: {
+    fontFamily: "ui-monospace, Menlo, monospace",
+    fontSize: 10,
+    color: "#555",
+    wordBreak: "break-all" as const,
   },
   footer: {
     marginTop: 16,
