@@ -27,6 +27,9 @@ cpal = "0.16"
 rubato = "0.16"
 # Pure-Rust; used by inject.rs grapheme-cluster chunking (utf16_chunks).
 unicode-segmentation = "1"
+# reqwest blocking client for Ollama LLM cleanup (cleanup.rs).
+# blocking feature uses an internal tokio runtime; no explicit tokio dep needed.
+reqwest = { version = "0.12", features = ["blocking", "json"] }
 
 [dev-dependencies]
 # hound: read WAV files in unit tests (real transcription test in stt.rs).

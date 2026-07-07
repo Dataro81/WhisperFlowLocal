@@ -174,7 +174,7 @@ struct SttInner {
 /// Tauri managed-state wrapper around the resident `SttEngine`.
 ///
 /// Register once in `setup()`:
-/// ```ignore
+/// ```text
 /// app.manage(stt::SttState::new());
 /// ```
 /// Retrieve in handlers via `app_handle.state::<stt::SttState>()`.

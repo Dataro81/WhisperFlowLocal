@@ -74,6 +74,11 @@ pub struct Settings {
     #[serde(default = "default_paste_averse_apps")]
     pub paste_averse_apps: Vec<String>,
 
+    /// Custom system prompt for the Ollama cleanup pass.
+    /// `None` → use the built-in default prompt from `cleanup::DEFAULT_SYSTEM_PROMPT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_prompt: Option<String>,
+
     /// Unknown/future fields, preserved verbatim on rewrite.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -88,6 +93,7 @@ impl Default for Settings {
             ollama_model: default_ollama_model(),
             ollama_url: default_ollama_url(),
             paste_averse_apps: default_paste_averse_apps(),
+            cleanup_prompt: None,
             extra: HashMap::new(),
         }
     }
@@ -170,6 +176,7 @@ mod tests {
             ollama_model: "llama3:8b".to_string(),
             ollama_url: "http://localhost:11435".to_string(),
             paste_averse_apps: vec![],
+            cleanup_prompt: Some("custom prompt".to_string()),
             extra: HashMap::new(),
         };
 
@@ -181,6 +188,7 @@ mod tests {
         assert!(!loaded.cleanup_enabled);
         assert_eq!(loaded.ollama_model, "llama3:8b");
         assert_eq!(loaded.ollama_url, "http://localhost:11435");
+        assert_eq!(loaded.cleanup_prompt.as_deref(), Some("custom prompt"));
     }
 
     // Defaults: missing file returns sane defaults.
@@ -197,6 +205,7 @@ mod tests {
         assert_eq!(settings.ollama_model, "gemma3:4b");
         assert_eq!(settings.ollama_url, "http://localhost:11434");
         assert!(settings.stt_model_path.ends_with("models/ggml-large-v3-turbo.bin"));
+        assert!(settings.cleanup_prompt.is_none());
     }
 
     // Unknown-field preservation: extra keys written by a future version survive a

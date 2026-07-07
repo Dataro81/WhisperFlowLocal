@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod cleanup;
 pub mod hotkey;
 #[cfg(target_os = "macos")]
 pub mod inject;
@@ -191,6 +192,30 @@ pub fn run() {
             // Keep capture Arc alive for the app lifetime.
             app.manage(capture);
 
+            // ---- Warm up Ollama model in background (non-blocking) ----
+            // Avoids the ~2.3 s cold-load penalty on the first dictation.
+            {
+                let settings_path = settings::app_settings_path(app.handle())
+                    .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
+                let s = settings::load_from(&settings_path);
+                if s.cleanup_enabled {
+                    let url = s.ollama_url.clone();
+                    let model = s.ollama_model.clone();
+                    let prompt = s.cleanup_prompt.clone();
+                    std::thread::Builder::new()
+                        .name("flowlocal-ollama-warmup".into())
+                        .spawn(move || {
+                            let engine = cleanup::CleanupEngine::new(
+                                &url,
+                                &model,
+                                prompt.as_deref(),
+                            );
+                            engine.warmup();
+                        })
+                        .ok();
+                }
+            }
+
             // ---- Manage HotkeyState (deferred init wrapper) ----
             app.manage(HotkeyState(Mutex::new(None)));
 
@@ -303,6 +328,7 @@ pub fn run() {
             permissions::get_permissions,
             permissions::open_permission_settings,
             permissions::request_microphone_permission,
+            cleanup::test_ollama_connection,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FlowLocal")

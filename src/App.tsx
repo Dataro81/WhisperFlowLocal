@@ -8,6 +8,8 @@ interface Settings {
   cleanup_enabled: boolean;
   ollama_model: string;
   ollama_url: string;
+  /** Custom system prompt for the Ollama cleanup pass; null/undefined = use built-in default. */
+  cleanup_prompt?: string | null;
   // Unknown extra fields are preserved transparently by the Rust backend;
   // the JS layer doesn't need to know about them.
   [key: string]: unknown;
@@ -22,11 +24,14 @@ const DEFAULT_SETTINGS: Settings = {
 };
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
+type TestStatus = "idle" | "testing" | "ok" | "error";
 
 export default function App() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [status, setStatus] = useState<SaveStatus>("idle");
   const [errorMsg, setErrorMsg] = useState("");
+  const [testStatus, setTestStatus] = useState<TestStatus>("idle");
+  const [testMsg, setTestMsg] = useState("");
 
   // Load settings on mount.
   useEffect(() => {
@@ -43,6 +48,19 @@ export default function App() {
     value: string | boolean
   ) {
     setSettings((prev) => ({ ...prev, [field]: value }));
+  }
+
+  async function handleTestConnection() {
+    setTestStatus("testing");
+    setTestMsg("");
+    try {
+      const msg = await invoke<string>("test_ollama_connection");
+      setTestMsg(msg);
+      setTestStatus("ok");
+    } catch (e) {
+      setTestMsg(String(e));
+      setTestStatus("error");
+    }
   }
 
   async function handleSave(e: React.FormEvent) {
@@ -125,6 +143,24 @@ export default function App() {
           />
         </label>
 
+        {/* Test Ollama connection */}
+        <div style={styles.testRow}>
+          <button
+            type="button"
+            style={styles.testBtn}
+            disabled={!settings.cleanup_enabled || testStatus === "testing"}
+            onClick={handleTestConnection}
+          >
+            {testStatus === "testing" ? "Testing…" : "Test Connection"}
+          </button>
+          {testStatus === "ok" && (
+            <span style={{ ...styles.statusMsg, color: "#34c759" }}>{testMsg}</span>
+          )}
+          {testStatus === "error" && (
+            <span style={{ ...styles.statusMsg, color: "#ff3b30" }}>{testMsg}</span>
+          )}
+        </div>
+
         {/* Save button + status */}
         <div style={styles.footer}>
           <button type="submit" style={styles.saveBtn} disabled={status === "saving"}>
@@ -195,6 +231,21 @@ const styles = {
     alignItems: "center",
     gap: 12,
     marginTop: 8,
+  },
+  testRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+  },
+  testBtn: {
+    padding: "7px 14px",
+    borderRadius: 8,
+    border: "1px solid #d1d1d6",
+    background: "transparent",
+    color: "inherit",
+    fontWeight: 500,
+    fontSize: 13,
+    cursor: "pointer",
   },
   saveBtn: {
     padding: "8px 18px",

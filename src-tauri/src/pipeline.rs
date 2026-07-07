@@ -24,6 +24,21 @@
 
 use serde::Serialize;
 
+/// Payload for the `flowlocal://transcript` event (ARCHITECTURE.md binding).
+#[derive(Debug, Clone, Serialize)]
+pub struct TranscriptEvent {
+    /// Raw STT output before LLM cleanup.
+    pub raw: String,
+    /// Text after cleanup (equals `raw` when cleanup is skipped or fails).
+    pub cleaned: String,
+    /// Milliseconds spent recording audio.
+    pub record_ms: u128,
+    /// Milliseconds spent on STT inference.
+    pub stt_ms: u128,
+    /// Milliseconds spent on LLM cleanup (0 when cleanup is disabled or skipped).
+    pub cleanup_ms: u128,
+}
+
 // ── State ─────────────────────────────────────────────────────────────────────
 
 /// Pipeline states — used as `flowlocal://state` event payload.
@@ -128,8 +143,8 @@ pub use macos_pipeline::Pipeline;
 
 #[cfg(target_os = "macos")]
 mod macos_pipeline {
-    use super::PipelineStateMachine;
-    use crate::{audio::AudioCapture, inject, set_tray_state, settings, stt, TrayState};
+    use super::{PipelineStateMachine, TranscriptEvent};
+    use crate::{audio::AudioCapture, cleanup, inject, set_tray_state, settings, stt, TrayState};
     use std::sync::{Arc, Mutex};
     use tauri::{AppHandle, Emitter, Manager};
 
@@ -252,22 +267,66 @@ mod macos_pipeline {
                 log::info!(
                     "[pipeline] record_ms={record_ms} stt_ms={stt_ms} method=Skipped"
                 );
-                emit_transcript(&self.app, "");
+                emit_transcript(
+                    &self.app,
+                    TranscriptEvent {
+                        raw: String::new(),
+                        cleaned: String::new(),
+                        record_ms,
+                        stt_ms,
+                        cleanup_ms: 0,
+                    },
+                );
                 self.back_to_idle();
                 return;
             }
 
-            log::info!("[pipeline] transcript: {transcript:?}");
-            emit_transcript(&self.app, &transcript);
+            log::info!("[pipeline] raw transcript: {transcript:?}");
 
-            // Inject.
+            // ── Cleanup (LLM pass) ────────────────────────────────────────
+            let (cleaned, cleanup_ms) = if current_settings.cleanup_enabled {
+                let engine = cleanup::CleanupEngine::new(
+                    &current_settings.ollama_url,
+                    &current_settings.ollama_model,
+                    current_settings.cleanup_prompt.as_deref(),
+                );
+                let cleanup_start = std::time::Instant::now();
+                let cleaned = engine
+                    .clean(&transcript, None)
+                    .unwrap_or_else(|e| {
+                        log::warn!("[cleanup] error ({}); using raw transcript", e);
+                        transcript.clone()
+                    });
+                let cleanup_ms = cleanup_start.elapsed().as_millis();
+                log::info!("[pipeline] cleanup_ms={cleanup_ms}");
+                (cleaned, cleanup_ms)
+            } else {
+                log::debug!("[pipeline] cleanup disabled");
+                (transcript.clone(), 0u128)
+            };
+
+            log::info!("[pipeline] cleaned: {cleaned:?}");
+
+            // Emit structured transcript event.
+            emit_transcript(
+                &self.app,
+                TranscriptEvent {
+                    raw: transcript.clone(),
+                    cleaned: cleaned.clone(),
+                    record_ms,
+                    stt_ms,
+                    cleanup_ms,
+                },
+            );
+
+            // ── Inject ────────────────────────────────────────────────────
             let inject_start = std::time::Instant::now();
-            match inject::insert_text(&self.app, &transcript) {
+            match inject::insert_text(&self.app, &cleaned) {
                 Ok(method) => {
                     let inject_ms = inject_start.elapsed().as_millis();
                     log::info!(
                         "[pipeline] record_ms={record_ms} stt_ms={stt_ms} \
-                         inject_ms={inject_ms} method={method:?}"
+                         cleanup_ms={cleanup_ms} inject_ms={inject_ms} method={method:?}"
                     );
                 }
                 Err(e) => {
@@ -275,7 +334,7 @@ mod macos_pipeline {
                     log::error!("[inject] all legs failed: {e}");
                     log::info!(
                         "[pipeline] record_ms={record_ms} stt_ms={stt_ms} \
-                         inject_ms={inject_ms} method=failed"
+                         cleanup_ms={cleanup_ms} inject_ms={inject_ms} method=failed"
                     );
                 }
             }
@@ -296,8 +355,8 @@ mod macos_pipeline {
         }
     }
 
-    fn emit_transcript(app: &AppHandle, text: &str) {
-        if let Err(e) = app.emit("flowlocal://transcript", text) {
+    fn emit_transcript(app: &AppHandle, event: TranscriptEvent) {
+        if let Err(e) = app.emit("flowlocal://transcript", &event) {
             log::warn!("[pipeline] failed to emit flowlocal://transcript: {e}");
         }
     }
