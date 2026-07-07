@@ -249,7 +249,7 @@ pub fn run() {
             app.manage(stt::PartialSttState::new());
 
             // ---- Initialise audio capture ----
-            let initial_capture: Option<AudioCapture> = match AudioCapture::new() {
+            let initial_capture: Option<AudioCapture> = match AudioCapture::new(None) {
                 Ok(cap) => Some(cap),
                 Err(e) => {
                     log::warn!(

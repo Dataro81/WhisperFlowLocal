@@ -384,7 +384,7 @@ mod macos_pipeline {
 
             let mut guard = self.capture.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                match AudioCapture::new() {
+                match AudioCapture::new(None) {
                     Ok(cap) => {
                         log::info!("[audio] re-enumerated input device");
                         *guard = Some(cap);

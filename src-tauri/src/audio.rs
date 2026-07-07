@@ -125,6 +125,49 @@ pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Result<Vec<f
     Ok(output)
 }
 
+// ── InputDeviceInfo + list_input_devices ──────────────────────────────────────
+
+/// Metadata for one enumerated audio input device.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct InputDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Enumerate all available audio input devices on the default cpal host.
+///
+/// Per-device enumeration errors are logged and skipped — never fails the list.
+/// Returns an empty Vec when no mic permission or no devices are present.
+#[tauri::command]
+pub fn list_input_devices() -> Vec<InputDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_input_device()
+        .and_then(|d| d.name().ok());
+
+    let devices = match host.input_devices() {
+        Ok(iter) => iter,
+        Err(e) => {
+            log::warn!("[audio] list_input_devices: host.input_devices() error: {e}");
+            return Vec::new();
+        }
+    };
+
+    let mut result = Vec::new();
+    for device in devices {
+        let name = match device.name() {
+            Ok(n) => n,
+            Err(e) => {
+                log::debug!("[audio] list_input_devices: skipping device (name error): {e}");
+                continue;
+            }
+        };
+        let is_default = default_name.as_deref() == Some(name.as_str());
+        result.push(InputDeviceInfo { name, is_default });
+    }
+    result
+}
+
 // ── Internal types used by the capture thread ─────────────────────────────────
 
 /// State shared between the cpal stream callback and the capture thread.
@@ -181,19 +224,55 @@ enum CaptureCmd {
 fn capture_thread(
     cmd_rx: mpsc::Receiver<CaptureCmd>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
+    preferred: Option<String>,
 ) {
     let host = cpal::default_host();
-    let device = match host.default_input_device() {
-        Some(d) => d,
-        None => {
-            let _ = init_tx.send(Err(
-                "no default audio input device found \
-                 (is a microphone connected and Microphone permission granted?)"
-                    .into(),
-            ));
-            return;
+
+    // Resolve the device: try preferred name first, fall back to system default.
+    let default_device = host.default_input_device();
+    let device = if let Some(ref pref_name) = preferred {
+        // Search for a device whose name matches exactly.
+        let found = host
+            .input_devices()
+            .ok()
+            .and_then(|mut iter| iter.find(|d| d.name().ok().as_deref() == Some(pref_name)));
+        match found {
+            Some(d) => {
+                log::info!("[audio] capture thread: using preferred device '{pref_name}'");
+                d
+            }
+            None => {
+                log::warn!(
+                    "[audio] preferred device '{pref_name}' not found — \
+                     falling back to system default"
+                );
+                match default_device {
+                    Some(d) => d,
+                    None => {
+                        let _ = init_tx.send(Err(
+                            "no default audio input device found \
+                             (is a microphone connected and Microphone permission granted?)"
+                                .into(),
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+    } else {
+        match default_device {
+            Some(d) => d,
+            None => {
+                let _ = init_tx.send(Err(
+                    "no default audio input device found \
+                     (is a microphone connected and Microphone permission granted?)"
+                        .into(),
+                ));
+                return;
+            }
         }
     };
+
     let name = device.name().unwrap_or_else(|_| "<unknown>".into());
     log::info!("[audio] capture thread: device = {name}");
     let _ = init_tx.send(Ok(()));
@@ -420,24 +499,33 @@ pub struct AudioCapture {
     cmd_tx: mpsc::SyncSender<CaptureCmd>,
     /// Keeps the capture thread alive; dropped (detached) when `AudioCapture` is dropped.
     _thread: std::thread::JoinHandle<()>,
+    /// Device name this capture was created with (`None` = system default).
+    pub created_with: Option<String>,
 }
 
 impl AudioCapture {
     /// Enumerate the default input device and start the capture thread.
+    ///
+    /// Pass `preferred = Some("Device Name")` to request a specific input device.
+    /// If the preferred device is not found, a warning is logged and the system
+    /// default is used instead (never fails due to missing preferred device).
     ///
     /// Returns `Err` if:
     /// - no default input device is available, or
     /// - the Microphone TCC permission has not been granted.
     ///
     /// The error is descriptive; the app keeps running without mic capture.
-    pub fn new() -> Result<Self> {
+    pub fn new(preferred: Option<&str>) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CaptureCmd>(4);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(0);
+
+        let preferred_owned = preferred.map(str::to_owned);
+        let preferred_for_thread = preferred_owned.clone();
 
         let thread = std::thread::Builder::new()
             .name("flowlocal-capture".into())
             .spawn(move || {
-                capture_thread(cmd_rx, init_tx);
+                capture_thread(cmd_rx, init_tx, preferred_for_thread);
             })
             .map_err(|e| anyhow!("failed to spawn capture thread: {e}"))?;
 
@@ -451,6 +539,7 @@ impl AudioCapture {
         Ok(AudioCapture {
             cmd_tx,
             _thread: thread,
+            created_with: preferred_owned,
         })
     }
 
@@ -559,6 +648,7 @@ impl AudioCapture {
         AudioCapture {
             cmd_tx,
             _thread: thread,
+            created_with: None,
         }
     }
 
@@ -596,6 +686,7 @@ impl AudioCapture {
         AudioCapture {
             cmd_tx,
             _thread: thread,
+            created_with: None,
         }
     }
 }
@@ -883,5 +974,23 @@ mod tests {
         let mut cap = AudioCapture::new_no_device();
         let result = cap.start();
         assert!(result.is_err(), "start() with no device must return Err");
+    }
+
+    // ── list_input_devices smoke test ─────────────────────────────────────────
+
+    /// list_input_devices() does not panic and returns ≥1 device with exactly one is_default=true.
+    /// This machine has a built-in microphone; enumeration does not require TCC.
+    #[test]
+    fn test_list_input_devices_smoke() {
+        let devices = list_input_devices();
+        assert!(
+            !devices.is_empty(),
+            "expected at least one input device on this machine"
+        );
+        let default_count = devices.iter().filter(|d| d.is_default).count();
+        assert_eq!(
+            default_count, 1,
+            "expected exactly one is_default=true device, got {default_count}"
+        );
     }
 }
