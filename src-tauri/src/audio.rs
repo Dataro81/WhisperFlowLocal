@@ -52,12 +52,17 @@ const MAX_DURATION_SECS: u64 = 5 * 60; // 5 minutes
 /// * `rate`     — source sample rate in Hz.
 /// * `channels` — number of interleaved channels (`1` = already mono).
 ///
-/// Returns mono f32 PCM at 16 000 Hz suitable for Whisper.
-pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Vec<f32> {
+/// # Returns
+/// - `Ok(Vec<f32>)` containing mono PCM at 16 000 Hz suitable for Whisper.
+/// - `Err` if resampler construction fails (e.g., invalid rate combinations).
+///
+/// # Panics
+/// If channels > 1 and samples.len() is not a multiple of channels.
+pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Result<Vec<f32>> {
     use rubato::{FftFixedIn, Resampler};
 
     if samples.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // 1. Downmix interleaved multi-channel → mono (average frames).
@@ -73,7 +78,7 @@ pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Vec<f32> {
 
     // 2. Short-circuit: already at target rate — return downmixed mono.
     if rate == WHISPER_RATE {
-        return mono;
+        return Ok(mono);
     }
 
     // 3. Resample via rubato FftFixedIn.
@@ -82,13 +87,8 @@ pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Vec<f32> {
     let out_rate = WHISPER_RATE as usize;
     const CHUNK: usize = 1024;
 
-    let mut resampler = match FftFixedIn::<f32>::new(in_rate, out_rate, CHUNK, 2, 1) {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("[audio::to_whisper_pcm] FftFixedIn init failed: {e}");
-            return mono; // graceful fallback: return non-resampled mono
-        }
-    };
+    let mut resampler = FftFixedIn::<f32>::new(in_rate, out_rate, CHUNK, 2, 1)
+        .map_err(|e| anyhow!("[audio::to_whisper_pcm] FftFixedIn init failed: {e}"))?;
 
     let expected_out = (mono.len() as f64 * out_rate as f64 / in_rate as f64).ceil() as usize;
     let mut output: Vec<f32> = Vec::with_capacity(expected_out + CHUNK);
@@ -116,7 +116,7 @@ pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Vec<f32> {
         }
     }
 
-    output
+    Ok(output)
 }
 
 // ── Internal types used by the capture thread ─────────────────────────────────
@@ -442,7 +442,7 @@ impl AudioCapture {
     /// Downmixes and resamples the raw buffer via [`to_whisper_pcm`].
     /// The buffer is transferred to the caller; nothing is retained.
     ///
-    /// Returns `Err` if no capture is active.
+    /// Returns `Err` if no capture is active or resampling fails.
     pub fn stop(&mut self) -> Result<Vec<f32>> {
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<StopData, String>>(0);
         self.cmd_tx
@@ -453,7 +453,7 @@ impl AudioCapture {
             .map_err(|_| anyhow!("no reply from capture thread"))?
             .map_err(|e| anyhow!("{e}"))?;
 
-        let pcm = to_whisper_pcm(&data.samples, data.rate, data.channels);
+        let pcm = to_whisper_pcm(&data.samples, data.rate, data.channels)?;
         log::info!(
             "[audio] to_whisper_pcm: {} output samples ({:.2}s @ 16 kHz)",
             pcm.len(),
@@ -549,16 +549,16 @@ mod tests {
         let n_frames = rate as usize; // 1 second
         let samples = sine_wave(rate, channels, n_frames);
 
-        let out = to_whisper_pcm(&samples, rate, channels);
+        let out = to_whisper_pcm(&samples, rate, channels).expect("resampling should succeed");
 
         // Expected: n_frames / 3 ≈ 16000 samples.
         let expected = n_frames * WHISPER_RATE as usize / rate as usize;
-        // ±25% tolerance: resampler flush tail + latency frames.
-        let tolerance = expected / 4;
+        // ±5% tolerance: resampler tail flush should be predictable.
+        let tolerance = (expected as f64 * 0.05).ceil() as usize;
         assert!(
             out.len() >= expected.saturating_sub(tolerance)
                 && out.len() <= expected + tolerance,
-            "expected ~{expected} samples (±25%), got {} \
+            "expected ~{expected} samples (±5%), got {} \
              (rate={rate}, channels={channels})",
             out.len()
         );
@@ -579,14 +579,14 @@ mod tests {
         let n_frames = rate as usize / 2; // 0.5 seconds
         let samples = sine_wave(rate, channels, n_frames);
 
-        let out = to_whisper_pcm(&samples, rate, channels);
+        let out = to_whisper_pcm(&samples, rate, channels).expect("resampling should succeed");
 
         let expected = n_frames * WHISPER_RATE as usize / rate as usize;
-        let tolerance = expected / 4;
+        let tolerance = (expected as f64 * 0.05).ceil() as usize;
         assert!(
             out.len() >= expected.saturating_sub(tolerance)
                 && out.len() <= expected + tolerance,
-            "expected ~{expected} samples (±25%), got {} (rate={rate})",
+            "expected ~{expected} samples (±5%), got {} (rate={rate})",
             out.len()
         );
 
@@ -602,7 +602,7 @@ mod tests {
         let n_frames: usize = 2000;
         let samples = sine_wave(rate, channels, n_frames);
 
-        let out = to_whisper_pcm(&samples, rate, channels);
+        let out = to_whisper_pcm(&samples, rate, channels).expect("downmix should succeed");
 
         // Downmix only → exactly n_frames mono samples.
         assert_eq!(
@@ -617,8 +617,41 @@ mod tests {
     /// Empty input → empty output, no panic.
     #[test]
     fn test_to_whisper_pcm_empty_input() {
-        let out = to_whisper_pcm(&[], 48_000, 2);
+        let out = to_whisper_pcm(&[], 48_000, 2).expect("empty input should succeed");
         assert!(out.is_empty(), "empty input must produce empty output");
+    }
+
+    /// Tail-flush guard: CHUNK+1 samples produces output > CHUNK-sized output.
+    ///
+    /// Feed exactly 1025 samples (CHUNK=1024) at 48000 Hz mono, and verify
+    /// the output length exceeds what 1024 samples alone would produce.
+    /// This ensures the tail-flush via `process_partial` is not silently dropped.
+    #[test]
+    fn test_to_whisper_pcm_tail_flush_guard() {
+        let rate: u32 = 48_000;
+        let channels: u16 = 1;
+        const CHUNK: usize = 1024;
+        let n_frames = CHUNK + 1; // exactly CHUNK+1
+
+        let samples = sine_wave(rate, channels, n_frames);
+
+        // Process CHUNK+1 samples.
+        let out_with_tail = to_whisper_pcm(&samples, rate, channels)
+            .expect("resampling CHUNK+1 samples should succeed");
+
+        // Process only CHUNK samples (without the tail).
+        let out_chunk_only = to_whisper_pcm(&samples[..CHUNK * channels as usize], rate, channels)
+            .expect("resampling CHUNK samples should succeed");
+
+        // The output with the tail must be strictly greater than CHUNK alone.
+        // This verifies that process_partial is not silently dropping the remainder.
+        assert!(
+            out_with_tail.len() > out_chunk_only.len(),
+            "output with tail ({} samples) must exceed output without tail ({} samples); \
+             tail-flush may be silently dropped",
+            out_with_tail.len(),
+            out_chunk_only.len()
+        );
     }
 
     // ── Truncation cap ────────────────────────────────────────────────────────
