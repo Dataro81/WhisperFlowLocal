@@ -125,3 +125,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for detailed latency measurements.
 ## Known limitations
 
 > **List auto-formatting:** `gemma3:4b` outputs list items on separate lines (improved from v0 prose) but does not convert "First/Second/Third" ordinals to "1./2./3." numbered format. Switch to `qwen2.5:7b-instruct` (Settings → Ollama model) for automatic numbered list formatting — one setting change, same warm latency profile (~1.8–2.5 s). See BENCHMARKS.md I2 re-verify section for the evidence.
+
+> **Mic re-adoption on replugged device:** If you use a named microphone (Settings → General → Input Device), unplug it, and plug it back in, FlowLocal will not automatically re-adopt it. The setting stores the requested name; re-select it manually via Settings to resume use. On next hotkey press, the capture will recreate with the selected device.
+
+> **Identical device names:** When multiple input devices share the same name (e.g., two identical USB microphone models), FlowLocal cannot distinguish between them in v1. The picker selects the first match it finds. Use unique device names (macOS System Settings → Sound → Input, rename via property editor) or select them by replugging in order.
