@@ -284,6 +284,35 @@ impl SttState {
     }
 }
 
+// ── PartialSttState (second resident engine for tier-1 partials) ─────────────
+
+/// A second resident STT engine for partial (tier-1) transcription ticks.
+///
+/// Kept as a separate Tauri managed-state type so Tauri can manage it
+/// independently from [`SttState`] (managed state is keyed by type).
+///
+/// Uses a distinct [`SttState`] internally so the two engines never share a
+/// whisper context — concurrent Metal inference on a single context is unsafe.
+pub struct PartialSttState(pub SttState);
+
+impl PartialSttState {
+    pub fn new() -> Self {
+        PartialSttState(SttState::new())
+    }
+
+    /// Delegate to the inner [`SttState::transcribe`].
+    pub fn transcribe(&self, pcm: &[f32], model_path: &str) -> Result<String> {
+        self.0.transcribe(pcm, model_path)
+    }
+
+    /// Drop the loaded partial engine — must be called from `RunEvent::Exit`
+    /// before the Metal global device destructor fires (same SIGABRT caveat as
+    /// [`SttState::unload`]).
+    pub fn unload(&self) {
+        self.0.unload();
+    }
+}
+
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

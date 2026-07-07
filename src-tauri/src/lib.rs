@@ -50,6 +50,45 @@ pub struct HotkeyState(pub Mutex<Option<HotkeyManager>>);
 
 // ── Window helpers ────────────────────────────────────────────────────────────
 
+/// Create the always-on-top partial-text overlay window.
+///
+/// Frameless, non-focusable, transparent, positioned at bottom-centre of the
+/// primary monitor.  Hidden on creation — shown by the pipeline on Recording,
+/// hidden again on Idle.
+fn create_overlay_window(app: &AppHandle) {
+    if app.get_webview_window("overlay").is_some() {
+        return; // already created
+    }
+
+    // Position: bottom-centre, 80 logical px from the screen edge.
+    let (pos_x, pos_y) = if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let phys = monitor.size();
+        let logical_w = phys.width as f64 / scale;
+        let logical_h = phys.height as f64 / scale;
+        let win_w = 480.0_f64;
+        let win_h = 60.0_f64;
+        ((logical_w - win_w) / 2.0, logical_h - win_h - 80.0)
+    } else {
+        (100.0, 800.0) // safe fallback
+    };
+
+    match WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .focused(false)
+        .skip_taskbar(true)
+        .visible(false)
+        .inner_size(480.0, 60.0)
+        .position(pos_x, pos_y)
+        .build()
+    {
+        Ok(_) => log::info!("[overlay] window created"),
+        Err(e) => log::warn!("[overlay] window creation failed: {e}"),
+    }
+}
+
 fn open_settings_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.show();
@@ -166,8 +205,12 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // ---- Initialise STT managed state ----
+            // ---- Initialise STT managed states ----
+            // Final transcription engine (large-v3-turbo or user-configured model).
             app.manage(stt::SttState::new());
+            // Partial (tier-1) transcription engine (base.en) — separate context
+            // so it never shares Metal state with the final engine.
+            app.manage(stt::PartialSttState::new());
 
             // ---- Initialise audio capture ----
             let initial_capture: Option<AudioCapture> = match AudioCapture::new() {
@@ -215,6 +258,9 @@ pub fn run() {
                         .ok();
                 }
             }
+
+            // ---- Create overlay window (hidden; shown during Recording) ----
+            create_overlay_window(app.handle());
 
             // ---- Manage HotkeyState (deferred init wrapper) ----
             app.manage(HotkeyState(Mutex::new(None)));
@@ -334,8 +380,13 @@ pub fn run() {
         .expect("error while building FlowLocal")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                // Unload both whisper engines before process exit to prevent the
+                // ggml-metal global-device-free SIGABRT (Handy reference §A.11).
                 if let Some(stt) = app.try_state::<stt::SttState>() {
                     stt.unload();
+                }
+                if let Some(partial_stt) = app.try_state::<stt::PartialSttState>() {
+                    partial_stt.unload();
                 }
             }
         });

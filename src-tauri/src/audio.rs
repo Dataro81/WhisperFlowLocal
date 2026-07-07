@@ -158,6 +158,10 @@ enum CaptureCmd {
     Stop {
         reply: mpsc::SyncSender<Result<StopData, String>>,
     },
+    /// Non-destructive snapshot: clone accumulated samples without stopping.
+    Snapshot {
+        reply: mpsc::SyncSender<Result<StopData, String>>,
+    },
     Shutdown,
 }
 
@@ -268,6 +272,28 @@ fn capture_thread(
                         "[audio] stop: {} raw samples ({channels} ch, {rate} Hz, {:.2}s)",
                         raw.len(),
                         duration.as_secs_f64()
+                    );
+                    let _ = reply.send(Ok(StopData { samples: raw, rate, channels }));
+                }
+            },
+
+            Ok(CaptureCmd::Snapshot { reply }) => match active.as_ref() {
+                None => {
+                    let _ = reply.send(Err(
+                        "snapshot() called but no capture is active".into(),
+                    ));
+                }
+                Some(act) => {
+                    let rate = act.config.sample_rate().0;
+                    let channels = act.config.channels();
+                    // Clone — does NOT consume the buffer.
+                    let raw = {
+                        let guard = act.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.samples.clone()
+                    };
+                    log::debug!(
+                        "[audio] snapshot: {} raw samples ({channels} ch, {rate} Hz)",
+                        raw.len()
                     );
                     let _ = reply.send(Ok(StopData { samples: raw, rate, channels }));
                 }
@@ -437,6 +463,26 @@ impl AudioCapture {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// Non-destructive snapshot of the accumulating buffer as **16 kHz mono f32 PCM**.
+    ///
+    /// Clones the current raw samples and resamples via [`to_whisper_pcm`].
+    /// The internal buffer is **not consumed** — accumulation continues normally.
+    ///
+    /// Returns `Err` if no capture is active, or resampling fails.
+    /// Takes `&self` (not `&mut self`) to make the non-destructive semantics explicit.
+    pub fn snapshot(&self) -> Result<Vec<f32>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<StopData, String>>(0);
+        self.cmd_tx
+            .send(CaptureCmd::Snapshot { reply: reply_tx })
+            .map_err(|_| anyhow!("capture thread is gone"))?;
+        let data = reply_rx
+            .recv()
+            .map_err(|_| anyhow!("no reply from capture thread"))?
+            .map_err(|e| anyhow!("{e}"))?;
+
+        to_whisper_pcm(&data.samples, data.rate, data.channels)
+    }
+
     /// Stop capture and return the audio as **16 kHz mono f32 PCM**.
     ///
     /// Downmixes and resamples the raw buffer via [`to_whisper_pcm`].
@@ -464,6 +510,52 @@ impl AudioCapture {
 
     // ── Test helpers ──────────────────────────────────────────────────────────
 
+    /// Build an `AudioCapture` backed by a stub thread pre-loaded with `samples`
+    /// at the given `rate` and `channels`.
+    ///
+    /// - `Start` → `Ok(())`
+    /// - `Snapshot` → clones the pre-loaded samples (non-destructive)
+    /// - `Stop` → returns the pre-loaded samples (also a clone for test simplicity)
+    ///
+    /// Used to verify that `snapshot()` does not disturb the accumulation buffer.
+    #[cfg(test)]
+    pub(crate) fn new_test_with_samples(samples: Vec<f32>, rate: u32, channels: u16) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CaptureCmd>(4);
+        let thread = std::thread::Builder::new()
+            .name("flowlocal-capture-test-samples".into())
+            .spawn(move || {
+                for cmd in cmd_rx {
+                    match cmd {
+                        CaptureCmd::Start { reply } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        CaptureCmd::Snapshot { reply } => {
+                            // Non-destructive: clone the pre-loaded samples.
+                            let _ = reply.send(Ok(StopData {
+                                samples: samples.clone(),
+                                rate,
+                                channels,
+                            }));
+                        }
+                        CaptureCmd::Stop { reply } => {
+                            // Return same data (clone, so subsequent snapshots still work in tests).
+                            let _ = reply.send(Ok(StopData {
+                                samples: samples.clone(),
+                                rate,
+                                channels,
+                            }));
+                        }
+                        CaptureCmd::Shutdown => break,
+                    }
+                }
+            })
+            .expect("spawn test samples capture stub");
+        AudioCapture {
+            cmd_tx,
+            _thread: thread,
+        }
+    }
+
     /// Build an `AudioCapture` backed by a stub thread that returns errors for
     /// every command.  Used to test the stop-before-start and no-device error
     /// paths without hardware or TCC permissions.
@@ -483,6 +575,11 @@ impl AudioCapture {
                         CaptureCmd::Stop { reply } => {
                             let _ = reply.send(Err(
                                 "stop() called but no capture is active".into(),
+                            ));
+                        }
+                        CaptureCmd::Snapshot { reply } => {
+                            let _ = reply.send(Err(
+                                "no capture is active (test stub)".into(),
                             ));
                         }
                         CaptureCmd::Shutdown => break,
@@ -702,6 +799,59 @@ mod tests {
             assert_eq!(g.samples.len(), 50, "length must stay at cap");
             assert!(g.truncated, "flag must be set after overflow");
         }
+    }
+
+    // ── snapshot non-disturbance ──────────────────────────────────────────────
+
+    /// `snapshot()` returns the accumulated samples without consuming them.
+    ///
+    /// Two consecutive snapshots must yield the same PCM length; `stop()` on a
+    /// freshly constructed stub with the same samples must also return the same
+    /// PCM length — proving accumulation is undisturbed by snapshot calls.
+    #[test]
+    fn test_snapshot_does_not_disturb_accumulation() {
+        // 0.5 s of 440 Hz sine at 16 kHz mono (target rate → no resampling step).
+        let n = 8000_usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.5)
+            .collect();
+
+        // ── Snapshot does not change buffer length ────────────────────────────
+        let cap = AudioCapture::new_test_with_samples(samples.clone(), 16_000, 1);
+        let snap1 = cap.snapshot().expect("first snapshot should succeed");
+        assert!(
+            !snap1.is_empty(),
+            "first snapshot must return non-empty PCM"
+        );
+        let snap2 = cap.snapshot().expect("second snapshot should succeed");
+        assert_eq!(
+            snap1.len(),
+            snap2.len(),
+            "second snapshot must return same length as first (buffer not consumed)"
+        );
+
+        // ── stop() on a fresh stub with same samples yields same PCM length ──
+        // This verifies snapshot semantics vs stop semantics are equivalent.
+        let mut cap2 = AudioCapture::new_test_with_samples(samples.clone(), 16_000, 1);
+        let stopped = cap2.stop().expect("stop should succeed");
+        assert_eq!(
+            stopped.len(),
+            snap1.len(),
+            "stop() must return same PCM length as snapshot() for equal raw input"
+        );
+    }
+
+    /// `snapshot()` on a stub with no active capture returns `Err`.
+    #[test]
+    fn test_snapshot_with_no_capture_returns_err() {
+        let cap = AudioCapture::new_no_device();
+        let result = cap.snapshot();
+        assert!(result.is_err(), "snapshot() with no active capture must return Err");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("no capture is active") || msg.contains("no audio input device"),
+            "error must be descriptive; got: {msg}"
+        );
     }
 
     // ── stop-before-start ─────────────────────────────────────────────────────

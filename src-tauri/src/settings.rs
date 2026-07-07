@@ -38,6 +38,22 @@ fn default_paste_averse_apps() -> Vec<String> {
     Vec::new()
 }
 
+fn default_partials_enabled() -> bool {
+    true
+}
+
+fn default_partial_model_path() -> String {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR"); // <repo>/src-tauri
+    let repo_root = Path::new(manifest_dir)
+        .parent()
+        .unwrap_or(Path::new("."));
+    repo_root
+        .join("models")
+        .join("ggml-base.en.bin")
+        .to_string_lossy()
+        .into_owned()
+}
+
 // ---- Settings struct ----
 
 /// Application settings persisted to
@@ -79,6 +95,17 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_prompt: Option<String>,
 
+    /// Whether to run the partial (tier-1) STT tick during recording.
+    /// Emits `flowlocal://partial` events for the overlay while the user is speaking.
+    #[serde(default = "default_partials_enabled")]
+    pub partials_enabled: bool,
+
+    /// Path to the whisper.cpp GGML model used for partial (tier-1) STT ticks.
+    /// Defaults to `models/ggml-base.en.bin` — a fast, small model that keeps
+    /// the tick latency under ~300 ms for short clips.
+    #[serde(default = "default_partial_model_path")]
+    pub partial_model_path: String,
+
     /// Unknown/future fields, preserved verbatim on rewrite.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -94,6 +121,8 @@ impl Default for Settings {
             ollama_url: default_ollama_url(),
             paste_averse_apps: default_paste_averse_apps(),
             cleanup_prompt: None,
+            partials_enabled: default_partials_enabled(),
+            partial_model_path: default_partial_model_path(),
             extra: HashMap::new(),
         }
     }
@@ -177,6 +206,8 @@ mod tests {
             ollama_url: "http://localhost:11435".to_string(),
             paste_averse_apps: vec![],
             cleanup_prompt: Some("custom prompt".to_string()),
+            partials_enabled: false,
+            partial_model_path: "/tmp/base.en.bin".to_string(),
             extra: HashMap::new(),
         };
 

@@ -145,8 +145,101 @@ pub use macos_pipeline::Pipeline;
 mod macos_pipeline {
     use super::{PipelineStateMachine, TranscriptEvent};
     use crate::{audio::AudioCapture, cleanup, inject, set_tray_state, settings, stt, TrayState};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
     use tauri::{AppHandle, Emitter, Manager};
+
+    // ── Partial tick ──────────────────────────────────────────────────────────
+
+    /// Manages the background partial-STT tick loop for one recording session.
+    ///
+    /// Spawned on `on_press_start` (when `partials_enabled`), stopped on
+    /// `on_press_end`.  The thread exits when `stop_flag` is set; in-flight
+    /// inference finishes naturally but its result is discarded.
+    struct PartialTicker {
+        stop_flag: Arc<AtomicBool>,
+        // Kept alive so the OS thread is not orphaned.
+        _thread: std::thread::JoinHandle<()>,
+    }
+
+    impl PartialTicker {
+        /// Spawn the tick loop.
+        ///
+        /// - Sleeps ~1 s between ticks.
+        /// - Skips a tick if the previous partial inference is still running.
+        /// - Takes a non-destructive `snapshot()` of the audio buffer each tick.
+        /// - Emits `flowlocal://partial` via the `AppHandle`.
+        fn start(
+            app: AppHandle,
+            capture: Arc<Mutex<Option<AudioCapture>>>,
+            model_path: String,
+        ) -> Self {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let busy_flag = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&stop_flag);
+            let busy = Arc::clone(&busy_flag);
+
+            let thread = std::thread::Builder::new()
+                .name("flowlocal-partial-tick".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(1_000));
+
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        // Skip-if-busy: never queue partial inferences.
+                        if busy
+                            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                            .is_err()
+                        {
+                            log::debug!("[partial] tick skip-if-busy");
+                            continue;
+                        }
+
+                        // Snapshot the accumulating buffer (non-destructive).
+                        let pcm = {
+                            let guard =
+                                capture.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().and_then(|cap| cap.snapshot().ok())
+                        };
+
+                        if let Some(pcm) = pcm {
+                            // Use the second resident STT engine (base.en).
+                            let partial_stt =
+                                app.state::<stt::PartialSttState>();
+                            match partial_stt.transcribe(&pcm, &model_path) {
+                                Ok(text) if !text.is_empty() => {
+                                    // Discard if recording was released while running.
+                                    if !stop.load(Ordering::Relaxed) {
+                                        emit_partial(&app, &text);
+                                    }
+                                }
+                                Ok(_) => {} // empty transcript — normal for short clips
+                                Err(e) => {
+                                    log::warn!("[partial] STT error: {e}");
+                                }
+                            }
+                        }
+
+                        busy.store(false, Ordering::Release);
+                    }
+                    log::debug!("[partial] tick thread exiting");
+                })
+                .expect("spawn partial tick thread");
+
+            PartialTicker { stop_flag, _thread: thread }
+        }
+
+        /// Signal the tick thread to stop.  In-flight inference continues to
+        /// completion but its result is discarded (generation guard via stop_flag).
+        fn stop(&self) {
+            self.stop_flag.store(true, Ordering::Relaxed);
+        }
+    }
 
     /// Full dictation pipeline for macOS.
     ///
@@ -156,6 +249,8 @@ mod macos_pipeline {
         sm: PipelineStateMachine,
         app: AppHandle,
         capture: Arc<Mutex<Option<AudioCapture>>>,
+        /// Active partial tick loop; `None` when idle or partials are disabled.
+        partial_ticker: Option<PartialTicker>,
     }
 
     impl Pipeline {
@@ -164,16 +259,22 @@ mod macos_pipeline {
                 sm: PipelineStateMachine::new(),
                 app,
                 capture,
+                partial_ticker: None,
             }
         }
 
-        /// Handle hotkey press-start. Starts audio capture.
+        /// Handle hotkey press-start. Starts audio capture and the partial tick.
         pub fn on_press_start(&mut self) {
             if self.sm.on_press_start().is_none() {
                 return;
             }
             let _ = set_tray_state(&self.app, TrayState::Recording);
             emit_state(&self.app, "recording");
+
+            // Show overlay window.
+            if let Some(w) = self.app.get_webview_window("overlay") {
+                let _ = w.show();
+            }
 
             let mut guard = self.capture.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -190,6 +291,22 @@ mod macos_pipeline {
                     log::error!("[audio] start failed: {e}");
                 }
             }
+            drop(guard);
+
+            // Start partial tick loop if enabled in settings.
+            let current_settings = {
+                let p = settings::app_settings_path(&self.app)
+                    .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
+                settings::load_from(&p)
+            };
+            if current_settings.partials_enabled {
+                self.partial_ticker = Some(PartialTicker::start(
+                    self.app.clone(),
+                    Arc::clone(&self.capture),
+                    current_settings.partial_model_path,
+                ));
+                log::debug!("[partial] tick loop started");
+            }
         }
 
         /// Handle hotkey press-end. Stops audio, runs STT, injects text.
@@ -198,6 +315,14 @@ mod macos_pipeline {
                 Some(r) => r,
                 None => return,
             };
+
+            // Stop partial tick immediately — final path must not be delayed.
+            // Any in-flight partial inference finishes in the background; its
+            // result is discarded because the stop_flag is set.
+            if let Some(ticker) = self.partial_ticker.take() {
+                ticker.stop();
+                log::debug!("[partial] tick loop stopped on press-end");
+            }
 
             let _ = set_tray_state(&self.app, TrayState::Processing);
             emit_state(&self.app, "processing");
@@ -346,6 +471,11 @@ mod macos_pipeline {
             self.sm.finish_processing();
             let _ = set_tray_state(&self.app, TrayState::Idle);
             emit_state(&self.app, "idle");
+
+            // Hide overlay on Idle.
+            if let Some(w) = self.app.get_webview_window("overlay") {
+                let _ = w.hide();
+            }
         }
     }
 
@@ -360,6 +490,13 @@ mod macos_pipeline {
             log::warn!("[pipeline] failed to emit flowlocal://transcript: {e}");
         }
     }
+
+    /// Emit a partial (tier-1) transcript event to the overlay window.
+    fn emit_partial(app: &AppHandle, text: &str) {
+        if let Err(e) = app.emit("flowlocal://partial", text) {
+            log::warn!("[partial] failed to emit flowlocal://partial: {e}");
+        }
+    }
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -367,6 +504,8 @@ mod macos_pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn fresh() -> PipelineStateMachine {
         PipelineStateMachine::new()
@@ -480,5 +619,88 @@ mod tests {
         let (_state, record_ms) = sm.on_press_end().unwrap();
         // Just verify it's a sane number (unit test runs in microseconds).
         assert!(record_ms < 1_000, "record_ms={record_ms} should be tiny in tests");
+    }
+
+    // ── Partial tick scheduling — skip-if-busy ────────────────────────────────
+    //
+    // The tick loop uses an AtomicBool as a busy flag:
+    //   - compare_exchange(false, true) → Ok means "acquired, start inference"
+    //   - compare_exchange(false, true) → Err means "already busy, skip this tick"
+    //
+    // These tests exercise the CAS logic without a real timer or STT engine.
+
+    /// Helper: simulate one tick attempt and return whether inference ran.
+    fn tick_attempt(busy: &Arc<AtomicBool>) -> bool {
+        if busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false; // skip
+        }
+        // Simulate instant inference then release.
+        busy.store(false, Ordering::Release);
+        true
+    }
+
+    #[test]
+    fn partial_tick_runs_when_not_busy() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let ran = tick_attempt(&busy);
+        assert!(ran, "tick should run when busy=false");
+        assert!(!busy.load(Ordering::Relaxed), "busy must be cleared after tick");
+    }
+
+    #[test]
+    fn partial_tick_skips_when_busy() {
+        let busy = Arc::new(AtomicBool::new(false));
+        // Simulate a long-running inference: busy=true set externally.
+        busy.store(true, Ordering::SeqCst);
+        let ran = tick_attempt(&busy);
+        assert!(!ran, "tick should be skipped when busy=true");
+        // The previous inference is still holding busy; confirm it's still true.
+        assert!(busy.load(Ordering::Relaxed), "busy must remain true after skip");
+    }
+
+    #[test]
+    fn partial_tick_sequential_ticks_run() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        for _ in 0..3 {
+            if tick_attempt(&busy) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            3,
+            "all 3 non-overlapping ticks should run"
+        );
+    }
+
+    #[test]
+    fn partial_tick_only_one_runs_when_overlap() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+
+        // First tick acquires busy and "runs inference" (doesn't release yet).
+        let acquired = busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok();
+        assert!(acquired, "first tick should acquire the busy flag");
+        count.fetch_add(1, Ordering::Relaxed);
+
+        // Concurrent second tick should skip (busy still true).
+        let ran_second = tick_attempt(&busy);
+        assert!(!ran_second, "concurrent second tick should be skipped");
+
+        // Release by first tick.
+        busy.store(false, Ordering::Release);
+
+        // Third tick should run now that busy is clear.
+        let ran_third = tick_attempt(&busy);
+        assert!(ran_third, "tick after release should run");
+        count.fetch_add(1, Ordering::Relaxed);
+
+        assert_eq!(count.load(Ordering::Relaxed), 2, "exactly 2 inferences ran");
     }
 }
