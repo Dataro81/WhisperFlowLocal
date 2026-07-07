@@ -1103,11 +1103,15 @@ dependencies = [
  "handy-keys",
  "hound",
  "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "rubato",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "unicode-segmentation",
  "whisper-rs",
 ]
 

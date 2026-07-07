@@ -236,9 +236,8 @@ pub fn run() {
                                             {
                                                 let inject_start = std::time::Instant::now();
                                                 match inject::insert_text(
-                                                    &text,
                                                     &app_handle,
-                                                    &current_settings.paste_averse_apps,
+                                                    &text,
                                                 ) {
                                                     Ok(method) => {
                                                         let inject_ms =
@@ -254,21 +253,44 @@ pub fn run() {
                                                         );
                                                     }
                                                     Err(e) => {
+                                                        let inject_ms =
+                                                            inject_start.elapsed().as_millis();
                                                         log::error!(
                                                             "[inject] all legs failed: {e}"
+                                                        );
+                                                        log::info!(
+                                                            "[pipeline] \
+                                                             record_ms={record_ms} \
+                                                             stt_ms={stt_ms} \
+                                                             inject_ms={inject_ms} \
+                                                             method=failed"
                                                         );
                                                     }
                                                 }
                                             }
                                         }
                                         Ok(_) => {
+                                            let stt_ms = stt_start.elapsed().as_millis();
                                             log::info!(
                                                 "[pipeline] empty transcript \
                                                  (silent or very short recording)"
                                             );
+                                            log::info!(
+                                                "[pipeline] \
+                                                 record_ms={record_ms} \
+                                                 stt_ms={stt_ms} \
+                                                 method=Skipped"
+                                            );
                                         }
                                         Err(e) => {
+                                            let stt_ms = stt_start.elapsed().as_millis();
                                             log::error!("[pipeline] STT failed: {e}");
+                                            log::info!(
+                                                "[pipeline] \
+                                                 record_ms={record_ms} \
+                                                 stt_ms={stt_ms} \
+                                                 method=failed"
+                                            );
                                             // Surface the error in the tray tooltip so
                                             // the user knows the model is misconfigured.
                                             if let Some(tray) = app_handle.tray_by_id("main") {

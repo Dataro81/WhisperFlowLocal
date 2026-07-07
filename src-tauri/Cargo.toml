@@ -25,6 +25,8 @@ dirs = "5"
 log = "0.4"
 cpal = "0.16"
 rubato = "0.16"
+# Pure-Rust; used by inject.rs grapheme-cluster chunking (utf16_chunks).
+unicode-segmentation = "1"
 
 [dev-dependencies]
 # hound: read WAV files in unit tests (real transcription test in stt.rs).
@@ -41,6 +43,12 @@ whisper-rs = { version = "0.16", features = ["metal"] }
 enigo = "0.6"
 # arboard: cross-platform clipboard save/restore for the paste leg.
 arboard = "3"
+# objc2 framework crates for NSWorkspace (frontmost bundle-id lookup, inject.rs I3)
+# and for is-main-thread detection (inject.rs I5).
+# Versions are pinned to those already resolved by handy-keys 0.2 in Cargo.lock.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = "0.3"
 
 [profile.release]
 lto = true
