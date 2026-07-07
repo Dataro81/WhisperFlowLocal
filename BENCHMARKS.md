@@ -137,21 +137,44 @@ showed 6 190 ms for the same clip. Two causes:
    per clip; Ollama's `keep_alive` only keeps the *last* model warm, so most
    measurements included a 2-3 s model-reload.
 
-Warm steady-state with the production prompt (reviewer's live evidence, 3 consecutive
-gemma3:4b calls): cold 6767 ms → **warm 1089 ms / 1087 ms**.
-The fixed A/B re-run above confirms warm cleanup ≈ **~1.1 s** for gemma3:4b.
+Reviewer's live evidence (3 consecutive identical gemma3:4b calls, production prompt):
+cold 6767 ms → warm 1089 ms / 1087 ms. A follow-up probe reproduced this
+(1052 / 1014 ms) but showed `prompt_eval = 343 tok / ~105 ms` on the repeats —
+i.e. a **full KV-cache hit from repeating the identical prompt**, which no real
+dictation gets (every dictation is a novel transcript).
+
+Probe with **novel** one-sentence transcripts (production-representative, warm model):
+1762 / 1618 / 1661 ms, with `prompt_eval ≈ 820 ms` (full re-eval of the ~344-token
+prompt) + generation ≈ 440–570 ms. This matches the fixed A/B re-run above
+(onesentence 1722 ms). Two warm regimes therefore exist:
+
+| Regime | Cleanup latency | When it applies |
+|---|---|---|
+| Warm + full KV-cache hit | ~1.0–1.1 s | Identical repeated prompt only (benchmark artifact) |
+| Warm + novel transcript | ~1.6–1.8 s (one sentence) → ~2.6 s (list) | Every production dictation |
 
 ### Updated sub-2 s analysis — corrected warm numbers
 
-| Leg | Latency | Source |
-|---|---|---|
-| STT large-v3-turbo (final, warm) | ~476 ms | Phase 1 integration timing |
-| Cleanup gemma3:4b (warm, full prompt) | ~1 090 ms | Warm steady-state; live evidence + fixed A/B |
-| Inject | ~80 ms | Clipboard + Cmd+V |
-| **Total cleaned path** | **~1 646 ms** | |
+| Leg | Best case (KV-cached) | Typical (novel transcript) | Source |
+|---|---|---|---|
+| STT large-v3-turbo (final, warm) | ~476 ms | ~476 ms | Phase 1 integration timing |
+| Cleanup gemma3:4b (warm, full prompt) | ~1 090 ms | ~1 700 ms (one sentence) | Live evidence / fixed A/B + probe |
+| Inject | ~80 ms | ~80 ms | Clipboard + Cmd+V |
+| **Total cleaned path** | **~1.65 s** | **~2.2–2.3 s** | |
 
-**Assessment: sub-2 s target MET in production** (single warm model; warm gemma3:4b
-keeps_alive). The original Phase 2 conclusion ("does not meet sub-2 s target") was
-based on model-swap-contaminated numbers and is **retracted**.
+**Assessment:** The original Phase 2 conclusion ("cleanup costs 2.6–7.9 s; sub-2 s
+target far out of reach") was based on model-swap-contaminated numbers and is
+**retracted** — a single warm model removes that penalty entirely. With warm
+gemma3:4b (`keep_alive`), a one-sentence cleaned dictation lands at **~2.2 s** —
+marginally over the 2 s target; the best-case ~1.65 s is reached only when the
+prompt is KV-cached (not the production case). The raw path (≤50 chars, length
+gate) remains well under 600 ms.
 
-The raw path (≤50 chars, length gate) remains well under 600 ms.
+Levers to close the remaining ~0.2–0.3 s gap (Phase 3+):
+1. Shorten `DEFAULT_SYSTEM_PROMPT` — prompt-eval of the ~344-token prompt costs
+   ~820 ms; halving the prompt saves ~400 ms and alone brings the typical path
+   under 2 s.
+2. Ollama prefix caching of the constant system prompt (not observed to engage on
+   0.31.1 with novel suffixes — re-test on upgrade).
+3. The partials overlay already gives sub-1 s perceived feedback while the final
+   cleaned text lands.
