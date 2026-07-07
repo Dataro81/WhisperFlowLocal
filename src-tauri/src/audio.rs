@@ -1,0 +1,698 @@
+//! In-memory microphone capture for the FlowLocal push-to-talk pipeline.
+//!
+//! ## Design
+//!
+//! On macOS, `cpal::Stream` is `!Send` (it wraps a CoreAudio `AudioUnit` via a
+//! `Box<dyn FnMut()>` disconnect listener that is `!Send`).  To allow
+//! `AudioCapture` to be stored in `Arc<Mutex<…>>` and handed to Tauri's managed
+//! state (which requires `Send + Sync`), all cpal types are confined to a
+//! dedicated **capture thread** that communicates with the public API via mpsc
+//! channels — the same pattern Handy uses for its hotkey manager.
+//!
+//! ```text
+//! AudioCapture (Send+Sync)                capture thread
+//! ─────────────────────────              ─────────────────────────────
+//! start()  ──CaptureCmd::Start──▶  opens cpal::Stream at native rate/ch
+//! stop()   ──CaptureCmd::Stop───▶  drops stream, returns raw samples
+//!                                  ↓
+//!          ◀─────────Vec<f32>──── to_whisper_pcm (pure, runs on caller)
+//! ```
+//!
+//! The pure DSP function [`to_whisper_pcm`] is separated from all `cpal`
+//! plumbing so it is unit-testable without hardware or TCC permissions.
+//!
+//! Audio is never written to disk or transmitted outside the process.
+
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use anyhow::{anyhow, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+
+// ── Constants ────────────────────────────────────────────────────────────────
+
+/// Target Whisper sample rate in Hz.
+const WHISPER_RATE: u32 = 16_000;
+
+/// Maximum recording length before the accumulation buffer is capped.
+const MAX_DURATION_SECS: u64 = 5 * 60; // 5 minutes
+
+// ── Pure DSP function ─────────────────────────────────────────────────────────
+
+/// Downmix interleaved multi-channel f32 samples to mono and resample to 16 kHz.
+///
+/// This is a **pure function** — no I/O, no `cpal` dependency.  It is separated
+/// from the cpal stream plumbing so unit tests can exercise the DSP path without
+/// hardware or TCC permissions.
+///
+/// # Arguments
+/// * `samples`  — interleaved raw samples at `rate` Hz with `channels` channels.
+/// * `rate`     — source sample rate in Hz.
+/// * `channels` — number of interleaved channels (`1` = already mono).
+///
+/// Returns mono f32 PCM at 16 000 Hz suitable for Whisper.
+pub fn to_whisper_pcm(samples: &[f32], rate: u32, channels: u16) -> Vec<f32> {
+    use rubato::{FftFixedIn, Resampler};
+
+    if samples.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Downmix interleaved multi-channel → mono (average frames).
+    let mono: Vec<f32> = if channels <= 1 {
+        samples.to_vec()
+    } else {
+        let ch = channels as usize;
+        samples
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().sum::<f32>() / ch as f32)
+            .collect()
+    };
+
+    // 2. Short-circuit: already at target rate — return downmixed mono.
+    if rate == WHISPER_RATE {
+        return mono;
+    }
+
+    // 3. Resample via rubato FftFixedIn.
+    //    chunk_size_in = 1024, sub_chunks = 2, nbr_channels = 1 (mono).
+    let in_rate = rate as usize;
+    let out_rate = WHISPER_RATE as usize;
+    const CHUNK: usize = 1024;
+
+    let mut resampler = match FftFixedIn::<f32>::new(in_rate, out_rate, CHUNK, 2, 1) {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("[audio::to_whisper_pcm] FftFixedIn init failed: {e}");
+            return mono; // graceful fallback: return non-resampled mono
+        }
+    };
+
+    let expected_out = (mono.len() as f64 * out_rate as f64 / in_rate as f64).ceil() as usize;
+    let mut output: Vec<f32> = Vec::with_capacity(expected_out + CHUNK);
+    let mut pos = 0;
+
+    // Process full chunks of exactly CHUNK frames.
+    while pos + CHUNK <= mono.len() {
+        match resampler.process(&[&mono[pos..pos + CHUNK]], None) {
+            Ok(out) => output.extend_from_slice(&out[0]),
+            Err(e) => {
+                log::error!("[audio::to_whisper_pcm] resample chunk error at pos={pos}: {e}");
+                break;
+            }
+        }
+        pos += CHUNK;
+    }
+
+    // Process the remaining partial chunk.
+    // `process_partial` zero-pads internally — no DC bias from manual padding.
+    if pos < mono.len() {
+        let tail = &mono[pos..];
+        match resampler.process_partial(Some(&[tail]), None) {
+            Ok(out) => output.extend_from_slice(&out[0]),
+            Err(e) => log::error!("[audio::to_whisper_pcm] resample tail error: {e}"),
+        }
+    }
+
+    output
+}
+
+// ── Internal types used by the capture thread ─────────────────────────────────
+
+/// State shared between the cpal stream callback and the capture thread.
+struct CaptureState {
+    /// Accumulated raw interleaved f32 samples at the device's native rate.
+    samples: Vec<f32>,
+    /// Set once the 5-minute cap is reached (log once, then ignore).
+    truncated: bool,
+    /// Hard sample-count limit = `MAX_DURATION_SECS × rate × channels`.
+    cap: usize,
+}
+
+/// An open cpal stream bundled with its config and shared buffer.
+struct ActiveStream {
+    /// Live stream — dropping it stops the CoreAudio callback.
+    stream: cpal::Stream,
+    /// Retained to surface sample rate and channel count in `stop()`.
+    config: cpal::SupportedStreamConfig,
+    /// When capture started (for duration logging).
+    started_at: Instant,
+    /// Shared buffer filled by the stream callback.
+    state: Arc<Mutex<CaptureState>>,
+}
+
+/// Payload returned by the capture thread when `Stop` is acknowledged.
+struct StopData {
+    samples: Vec<f32>,
+    rate: u32,
+    channels: u16,
+}
+
+/// Commands sent from `AudioCapture` to the dedicated capture thread.
+enum CaptureCmd {
+    Start {
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    Stop {
+        reply: mpsc::SyncSender<Result<StopData, String>>,
+    },
+    Shutdown,
+}
+
+// ── Capture thread ────────────────────────────────────────────────────────────
+
+/// Entry point for the dedicated capture thread.
+///
+/// Enumerates the default input device once, signals the caller via `init_tx`,
+/// then processes `CaptureCmd` messages until the channel is closed or a
+/// `Shutdown` command arrives.
+fn capture_thread(
+    cmd_rx: mpsc::Receiver<CaptureCmd>,
+    init_tx: mpsc::SyncSender<Result<(), String>>,
+) {
+    let host = cpal::default_host();
+    let device = match host.default_input_device() {
+        Some(d) => d,
+        None => {
+            let _ = init_tx.send(Err(
+                "no default audio input device found \
+                 (is a microphone connected and Microphone permission granted?)"
+                    .into(),
+            ));
+            return;
+        }
+    };
+    let name = device.name().unwrap_or_else(|_| "<unknown>".into());
+    log::info!("[audio] capture thread: device = {name}");
+    let _ = init_tx.send(Ok(()));
+
+    let mut active: Option<ActiveStream> = None;
+
+    loop {
+        match cmd_rx.recv() {
+            Ok(CaptureCmd::Start { reply }) => {
+                if active.is_some() {
+                    let _ = reply.send(Err(
+                        "capture already active — call stop() before start()".into(),
+                    ));
+                    continue;
+                }
+
+                let config = match device.default_input_config() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = reply.send(Err(format!(
+                            "could not query default input config \
+                             (Microphone permission may be denied): {e}"
+                        )));
+                        continue;
+                    }
+                };
+
+                let rate = config.sample_rate().0;
+                let channels = config.channels();
+                log::info!(
+                    "[audio] opening stream: {rate} Hz, {channels} ch, {:?}",
+                    config.sample_format()
+                );
+
+                let cap = (MAX_DURATION_SECS as usize)
+                    .saturating_mul(rate as usize)
+                    .saturating_mul(channels as usize);
+                let state = Arc::new(Mutex::new(CaptureState {
+                    samples: Vec::with_capacity(rate as usize * 2),
+                    truncated: false,
+                    cap,
+                }));
+
+                match build_stream(&device, &config, Arc::clone(&state)) {
+                    Ok(stream) => match stream.play() {
+                        Ok(()) => {
+                            active = Some(ActiveStream {
+                                stream,
+                                config,
+                                started_at: Instant::now(),
+                                state,
+                            });
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("failed to start stream: {e}")));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = reply.send(Err(e.to_string()));
+                    }
+                }
+            }
+
+            Ok(CaptureCmd::Stop { reply }) => match active.take() {
+                None => {
+                    let _ = reply.send(Err(
+                        "stop() called but no capture is active".into(),
+                    ));
+                }
+                Some(act) => {
+                    let duration = act.started_at.elapsed();
+                    let rate = act.config.sample_rate().0;
+                    let channels = act.config.channels();
+                    // Drop the stream before draining the buffer.
+                    drop(act.stream);
+                    let raw = {
+                        let mut guard = act.state.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut guard.samples)
+                    };
+                    log::info!(
+                        "[audio] stop: {} raw samples ({channels} ch, {rate} Hz, {:.2}s)",
+                        raw.len(),
+                        duration.as_secs_f64()
+                    );
+                    let _ = reply.send(Ok(StopData { samples: raw, rate, channels }));
+                }
+            },
+
+            Ok(CaptureCmd::Shutdown) | Err(_) => {
+                log::info!("[audio] capture thread shutting down");
+                // Dropping `active` here stops any live stream cleanly.
+                break;
+            }
+        }
+    }
+}
+
+// ── Stream construction helpers ───────────────────────────────────────────────
+
+/// Dispatch to the correctly typed `build_input_stream` overload.
+fn build_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    state: Arc<Mutex<CaptureState>>,
+) -> Result<cpal::Stream> {
+    match config.sample_format() {
+        SampleFormat::F32 => build_typed_stream::<f32>(device, config, state),
+        SampleFormat::I16 => build_typed_stream::<i16>(device, config, state),
+        SampleFormat::I32 => build_typed_stream::<i32>(device, config, state),
+        SampleFormat::U16 => build_typed_stream::<u16>(device, config, state),
+        SampleFormat::F64 => build_typed_stream::<f64>(device, config, state),
+        fmt => Err(anyhow!("unsupported sample format: {fmt:?}")),
+    }
+}
+
+/// Build a typed input stream, converting every sample to f32 via `Sample::from_sample`.
+fn build_typed_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    state: Arc<Mutex<CaptureState>>,
+) -> Result<cpal::Stream>
+where
+    T: SizedSample + Send + 'static,
+    f32: FromSample<T>,
+{
+    let stream = device
+        .build_input_stream(
+            &config.config(),
+            move |data: &[T], _info: &cpal::InputCallbackInfo| {
+                // Convert samples to f32 in a temporary Vec, then push.
+                let f32_data: Vec<f32> = data.iter().map(|&s| f32::from_sample(s)).collect();
+                push_samples(&state, &f32_data);
+            },
+            |e: cpal::StreamError| {
+                log::error!("[audio] stream error: {e}");
+            },
+            None, // no timeout
+        )
+        .map_err(|e| {
+            anyhow!(
+                "failed to build input stream \
+                 (Microphone permission may be denied): {e}"
+            )
+        })?;
+    Ok(stream)
+}
+
+/// Append `data` to the shared capture buffer, honouring the 5-minute cap.
+///
+/// Called on the cpal audio callback thread.
+fn push_samples(state: &Arc<Mutex<CaptureState>>, data: &[f32]) {
+    if data.is_empty() {
+        return;
+    }
+    let mut guard = match state.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            log::error!("[audio] capture mutex poisoned in callback: {e}");
+            return;
+        }
+    };
+
+    if guard.samples.len() >= guard.cap {
+        // Already at cap — set the flag on the first overflow call, then discard.
+        if !guard.truncated {
+            log::warn!(
+                "[audio] recording reached the 5-minute cap ({} samples); \
+                 additional audio truncated",
+                guard.cap
+            );
+            guard.truncated = true;
+        }
+        return;
+    }
+
+    let remaining = guard.cap - guard.samples.len();
+    let to_add = data.len().min(remaining);
+    guard.samples.extend_from_slice(&data[..to_add]);
+
+    if to_add < data.len() && !guard.truncated {
+        log::warn!(
+            "[audio] recording reached the 5-minute cap ({} samples); \
+             additional audio truncated",
+            guard.cap
+        );
+        guard.truncated = true;
+    }
+}
+
+// ── AudioCapture (public API, Send + Sync) ────────────────────────────────────
+
+/// Manages microphone capture for FlowLocal's push-to-talk pipeline.
+///
+/// `AudioCapture` is `Send + Sync` — all `cpal` types live on a dedicated
+/// capture thread and are accessed only via mpsc channels.
+///
+/// Audio is accumulated entirely in memory; nothing touches disk or leaves the
+/// process.
+pub struct AudioCapture {
+    /// Channel to the capture thread.
+    cmd_tx: mpsc::SyncSender<CaptureCmd>,
+    /// Keeps the capture thread alive; dropped (detached) when `AudioCapture` is dropped.
+    _thread: std::thread::JoinHandle<()>,
+}
+
+impl AudioCapture {
+    /// Enumerate the default input device and start the capture thread.
+    ///
+    /// Returns `Err` if:
+    /// - no default input device is available, or
+    /// - the Microphone TCC permission has not been granted.
+    ///
+    /// The error is descriptive; the app keeps running without mic capture.
+    pub fn new() -> Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CaptureCmd>(4);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(0);
+
+        let thread = std::thread::Builder::new()
+            .name("flowlocal-capture".into())
+            .spawn(move || {
+                capture_thread(cmd_rx, init_tx);
+            })
+            .map_err(|e| anyhow!("failed to spawn capture thread: {e}"))?;
+
+        // Wait for the capture thread to confirm device enumeration.
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => return Err(anyhow!("{msg}")),
+            Err(_) => return Err(anyhow!("capture thread terminated unexpectedly during init")),
+        }
+
+        Ok(AudioCapture {
+            cmd_tx,
+            _thread: thread,
+        })
+    }
+
+    /// Open a capture stream at the device's **native** sample rate and channel count.
+    ///
+    /// Returns `Err` if capture is already active or the stream cannot be opened.
+    /// The error is non-fatal; the app continues running.
+    pub fn start(&mut self) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), String>>(0);
+        self.cmd_tx
+            .send(CaptureCmd::Start { reply: reply_tx })
+            .map_err(|_| anyhow!("capture thread is gone"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("no reply from capture thread"))?
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Stop capture and return the audio as **16 kHz mono f32 PCM**.
+    ///
+    /// Downmixes and resamples the raw buffer via [`to_whisper_pcm`].
+    /// The buffer is transferred to the caller; nothing is retained.
+    ///
+    /// Returns `Err` if no capture is active.
+    pub fn stop(&mut self) -> Result<Vec<f32>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<StopData, String>>(0);
+        self.cmd_tx
+            .send(CaptureCmd::Stop { reply: reply_tx })
+            .map_err(|_| anyhow!("capture thread is gone"))?;
+        let data = reply_rx
+            .recv()
+            .map_err(|_| anyhow!("no reply from capture thread"))?
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let pcm = to_whisper_pcm(&data.samples, data.rate, data.channels);
+        log::info!(
+            "[audio] to_whisper_pcm: {} output samples ({:.2}s @ 16 kHz)",
+            pcm.len(),
+            pcm.len() as f64 / WHISPER_RATE as f64
+        );
+        Ok(pcm)
+    }
+
+    // ── Test helpers ──────────────────────────────────────────────────────────
+
+    /// Build an `AudioCapture` backed by a stub thread that returns errors for
+    /// every command.  Used to test the stop-before-start and no-device error
+    /// paths without hardware or TCC permissions.
+    #[cfg(test)]
+    pub(crate) fn new_no_device() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CaptureCmd>(4);
+        let thread = std::thread::Builder::new()
+            .name("flowlocal-capture-stub".into())
+            .spawn(move || {
+                for cmd in cmd_rx {
+                    match cmd {
+                        CaptureCmd::Start { reply } => {
+                            let _ = reply.send(Err(
+                                "no audio input device available (test stub)".into(),
+                            ));
+                        }
+                        CaptureCmd::Stop { reply } => {
+                            let _ = reply.send(Err(
+                                "stop() called but no capture is active".into(),
+                            ));
+                        }
+                        CaptureCmd::Shutdown => break,
+                    }
+                }
+            })
+            .expect("spawn test capture stub thread");
+        AudioCapture {
+            cmd_tx,
+            _thread: thread,
+        }
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        // Best-effort: signal the capture thread to clean up any live stream.
+        let _ = self.cmd_tx.send(CaptureCmd::Shutdown);
+        // The JoinHandle will detach on drop; the thread exits when it reads
+        // Shutdown (or when the channel is closed).
+    }
+}
+
+// ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    // ── helpers ───────────────────────────────────────────────────────────────
+
+    /// Generate `n_frames` of interleaved 440 Hz sine-wave at `rate` Hz / `channels`.
+    fn sine_wave(rate: u32, channels: u16, n_frames: usize) -> Vec<f32> {
+        let ch = channels as usize;
+        let mut out = Vec::with_capacity(n_frames * ch);
+        for i in 0..n_frames {
+            let t = i as f32 / rate as f32;
+            let s = (2.0 * PI * 440.0 * t).sin() * 0.5;
+            for _ in 0..ch {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Root-mean-square of a sample slice.
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples.iter().map(|&s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    // ── to_whisper_pcm ────────────────────────────────────────────────────────
+
+    /// 1-second stereo 48 kHz sine → length ≈ 16000, non-silent.
+    ///
+    /// Primary assertion: `output.len() ≈ input_frames × (16000 / 48000)`.
+    #[test]
+    fn test_to_whisper_pcm_stereo_48khz() {
+        let rate: u32 = 48_000;
+        let channels: u16 = 2;
+        let n_frames = rate as usize; // 1 second
+        let samples = sine_wave(rate, channels, n_frames);
+
+        let out = to_whisper_pcm(&samples, rate, channels);
+
+        // Expected: n_frames / 3 ≈ 16000 samples.
+        let expected = n_frames * WHISPER_RATE as usize / rate as usize;
+        // ±25% tolerance: resampler flush tail + latency frames.
+        let tolerance = expected / 4;
+        assert!(
+            out.len() >= expected.saturating_sub(tolerance)
+                && out.len() <= expected + tolerance,
+            "expected ~{expected} samples (±25%), got {} \
+             (rate={rate}, channels={channels})",
+            out.len()
+        );
+
+        // Non-silence: input amplitude 0.5 → RMS ≈ 0.354 → after resampling > 0.1.
+        let r = rms(&out);
+        assert!(
+            r > 0.1,
+            "output should be non-silent (rms={r:.4}); input was a 440 Hz sine"
+        );
+    }
+
+    /// 0.5-second mono 44.1 kHz sine → correct length, non-silent.
+    #[test]
+    fn test_to_whisper_pcm_mono_44100hz() {
+        let rate: u32 = 44_100;
+        let channels: u16 = 1;
+        let n_frames = rate as usize / 2; // 0.5 seconds
+        let samples = sine_wave(rate, channels, n_frames);
+
+        let out = to_whisper_pcm(&samples, rate, channels);
+
+        let expected = n_frames * WHISPER_RATE as usize / rate as usize;
+        let tolerance = expected / 4;
+        assert!(
+            out.len() >= expected.saturating_sub(tolerance)
+                && out.len() <= expected + tolerance,
+            "expected ~{expected} samples (±25%), got {} (rate={rate})",
+            out.len()
+        );
+
+        let r = rms(&out);
+        assert!(r > 0.1, "output should be non-silent (rms={r:.4})");
+    }
+
+    /// 16 kHz stereo → downmix only, no resampling.
+    #[test]
+    fn test_to_whisper_pcm_already_16khz_stereo() {
+        let rate: u32 = WHISPER_RATE;
+        let channels: u16 = 2;
+        let n_frames: usize = 2000;
+        let samples = sine_wave(rate, channels, n_frames);
+
+        let out = to_whisper_pcm(&samples, rate, channels);
+
+        // Downmix only → exactly n_frames mono samples.
+        assert_eq!(
+            out.len(),
+            n_frames,
+            "16 kHz stereo should downmix to exactly n_frames mono samples"
+        );
+        let r = rms(&out);
+        assert!(r > 0.1, "output should be non-silent (rms={r:.4})");
+    }
+
+    /// Empty input → empty output, no panic.
+    #[test]
+    fn test_to_whisper_pcm_empty_input() {
+        let out = to_whisper_pcm(&[], 48_000, 2);
+        assert!(out.is_empty(), "empty input must produce empty output");
+    }
+
+    // ── Truncation cap ────────────────────────────────────────────────────────
+
+    /// Pushing 2× the cap stores exactly `cap` samples and sets the flag.
+    #[test]
+    fn test_truncation_cap_stops_at_limit() {
+        let cap = 100;
+        let state = Arc::new(Mutex::new(CaptureState {
+            samples: Vec::new(),
+            truncated: false,
+            cap,
+        }));
+
+        push_samples(&state, &vec![0.5_f32; 200]);
+
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.samples.len(),
+            cap,
+            "buffer must be exactly at cap ({cap})"
+        );
+        assert!(guard.truncated, "truncated flag must be set after overflow");
+    }
+
+    /// Pushing exactly the cap does NOT set the flag; one extra sample does.
+    #[test]
+    fn test_truncation_flag_set_on_first_overflow() {
+        let cap = 50;
+        let state = Arc::new(Mutex::new(CaptureState {
+            samples: Vec::new(),
+            truncated: false,
+            cap,
+        }));
+
+        // Fill to exactly cap — flag must stay false.
+        push_samples(&state, &vec![0.1_f32; 50]);
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.samples.len(), 50);
+            assert!(!g.truncated, "flag must NOT be set at exactly the cap");
+        }
+
+        // One more sample triggers overflow — flag must flip.
+        push_samples(&state, &[0.2_f32]);
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.samples.len(), 50, "length must stay at cap");
+            assert!(g.truncated, "flag must be set after overflow");
+        }
+    }
+
+    // ── stop-before-start ─────────────────────────────────────────────────────
+
+    /// `stop()` before `start()` returns `Err("no capture is active")`.
+    ///
+    /// Uses `AudioCapture::new_no_device()` — no hardware or TCC permission needed.
+    #[test]
+    fn test_stop_before_start_returns_err() {
+        let mut cap = AudioCapture::new_no_device();
+        let result = cap.stop();
+        assert!(result.is_err(), "stop() without start() must return Err");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("no capture is active"),
+            "error message should mention 'no capture is active'; got: {msg}"
+        );
+    }
+
+    /// `start()` with no device returns `Err` (no hardware needed).
+    #[test]
+    fn test_start_with_no_device_returns_err() {
+        let mut cap = AudioCapture::new_no_device();
+        let result = cap.start();
+        assert!(result.is_err(), "start() with no device must return Err");
+    }
+}

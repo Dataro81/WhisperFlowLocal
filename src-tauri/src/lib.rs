@@ -1,6 +1,10 @@
+pub mod audio;
 pub mod hotkey;
 pub mod settings;
 
+use std::sync::{Arc, Mutex};
+
+use audio::AudioCapture;
 use hotkey::{HotkeyEvent, HotkeyManager};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -104,8 +108,24 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // ---- Initialise audio capture ----
+            // AudioCapture::new() enumerates the default input device.  If it
+            // fails (no device or Microphone TCC not yet granted), we proceed
+            // without a capture; the hotkey callback will retry on every press.
+            let initial_capture: Option<AudioCapture> = match AudioCapture::new() {
+                Ok(cap) => Some(cap),
+                Err(e) => {
+                    log::warn!(
+                        "[audio] init failed: {e}; \
+                         mic capture unavailable until permission is granted"
+                    );
+                    None
+                }
+            };
+            let capture: Arc<Mutex<Option<AudioCapture>>> =
+                Arc::new(Mutex::new(initial_capture));
+
             // ---- Start global push-to-talk hotkey ----
-            // Load settings to get the configured hotkey string.
             let hotkey_str = {
                 let path = settings::app_settings_path(app.handle())
                     .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
@@ -113,30 +133,85 @@ pub fn run() {
             };
 
             let app_handle = app.handle().clone();
+            let capture_ref = Arc::clone(&capture);
+
             match HotkeyManager::start(&hotkey_str, move |event| {
                 match &event {
                     HotkeyEvent::PressStart => {
                         log::info!("[hotkey] press start → Recording");
                         let _ = set_tray_state(&app_handle, TrayState::Recording);
+
+                        let mut guard =
+                            capture_ref.lock().unwrap_or_else(|e| e.into_inner());
+
+                        // Re-enumerate if no capture is available (e.g., TCC
+                        // granted after app start, or device hot-plugged).
+                        if guard.is_none() {
+                            match AudioCapture::new() {
+                                Ok(cap) => {
+                                    log::info!("[audio] re-enumerated input device");
+                                    *guard = Some(cap);
+                                }
+                                Err(e) => {
+                                    log::warn!("[audio] re-enumerate failed: {e}");
+                                }
+                            }
+                        }
+
+                        if let Some(cap) = guard.as_mut() {
+                            if let Err(e) = cap.start() {
+                                log::error!("[audio] start failed: {e}");
+                            }
+                        }
                     }
+
                     HotkeyEvent::PressEnd { mode } => {
                         log::info!("[hotkey] press end (mode={:?}) → Idle", mode);
                         let _ = set_tray_state(&app_handle, TrayState::Idle);
+
+                        let mut guard =
+                            capture_ref.lock().unwrap_or_else(|e| e.into_inner());
+
+                        if let Some(cap) = guard.as_mut() {
+                            match cap.stop() {
+                                Ok(pcm) => {
+                                    let count = pcm.len();
+                                    let dur_secs = count as f64 / 16_000.0;
+                                    log::info!(
+                                        "[audio] captured {} samples ({:.2}s @ 16 kHz) \
+                                         [mode={:?}] — STT wired in task 3.4",
+                                        count, dur_secs, mode
+                                    );
+                                    // `pcm` is dropped here; audio stays in memory
+                                    // only for this scope.  STT (task 3.4) will
+                                    // consume it via pipeline.rs instead of dropping.
+                                }
+                                Err(e) => {
+                                    log::error!("[audio] stop failed: {e}");
+                                }
+                            }
+                        } else {
+                            log::warn!("[audio] press end: no audio capture was active");
+                        }
                     }
                 }
             }) {
                 Ok(manager) => {
                     log::info!("[hotkey] push-to-talk hotkey '{}' registered", hotkey_str);
                     app.manage(manager);
+                    // Keep the capture Arc alive for the app's lifetime by
+                    // managing it as Tauri state.
+                    app.manage(capture);
                 }
                 Err(e) => {
                     // Non-fatal: Accessibility / Input Monitoring not yet granted.
-                    // The app still runs; the user must grant the permission and restart.
                     log::warn!(
                         "[hotkey] could not start hotkey listener ({}); \
                          grant Accessibility permission and restart",
                         e
                     );
+                    // Still manage capture so it isn't dropped.
+                    app.manage(capture);
                 }
             }
 
