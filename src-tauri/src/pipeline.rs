@@ -311,6 +311,9 @@ mod macos_pipeline {
         /// The auto-learn watcher captures the current value at spawn time and
         /// stops early when it observes a change (new hotkey press detected).
         generation: Arc<AtomicUsize>,
+        /// The `input_device` setting value that was used when the current `AudioCapture` was created.
+        /// Compared against the setting on each press-start to detect device changes.
+        capture_device: Option<String>,
     }
 
     impl Pipeline {
@@ -323,6 +326,7 @@ mod macos_pipeline {
                 captured_app: None,
                 captured_selection: None,
                 generation: Arc::new(AtomicUsize::new(0)),
+                capture_device: None,
             }
         }
 
@@ -382,14 +386,34 @@ mod macos_pipeline {
                 let _ = w.show();
             }
 
+            // Load settings first — needed for input_device and partials_enabled.
+            let current_settings = {
+                let p = settings::app_settings_path(&self.app)
+                    .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
+                settings::load_from(&p)
+            };
+
+            let desired_device = current_settings.input_device.clone();
             let mut guard = self.capture.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                match AudioCapture::new(None) {
+            let needs_recreate = guard.is_none()
+                || guard.as_ref().map(|c| &c.created_with) != Some(&desired_device);
+
+            if needs_recreate {
+                if guard.is_some() {
+                    log::info!(
+                        "[pipeline] input device changed ({:?} → {:?}); recreating capture",
+                        self.capture_device,
+                        desired_device
+                    );
+                    *guard = None; // drop the old capture (sends Shutdown to its thread)
+                }
+                match AudioCapture::new(desired_device.as_deref()) {
                     Ok(cap) => {
                         log::info!("[audio] re-enumerated input device");
                         *guard = Some(cap);
+                        self.capture_device = desired_device;
                     }
-                    Err(e) => log::warn!("[audio] re-enumerate failed: {e}"),
+                    Err(e) => log::warn!("[audio] enumerate failed: {e}"),
                 }
             }
             if let Some(cap) = guard.as_mut() {
@@ -403,11 +427,6 @@ mod macos_pipeline {
             // Command mode: skip the partial ticker — overlay filling with the
             // spoken instruction is noise while the selection has already been
             // captured.  The recording indicator is managed separately.
-            let current_settings = {
-                let p = settings::app_settings_path(&self.app)
-                    .unwrap_or_else(|_| std::path::PathBuf::from("settings.json"));
-                settings::load_from(&p)
-            };
             if current_settings.partials_enabled && mode != HotkeyMode::Command {
                 self.partial_ticker = Some(PartialTicker::start(
                     self.app.clone(),

@@ -418,6 +418,7 @@ pub fn run() {
             dictionary::dictionary_add,
             dictionary::dictionary_update,
             dictionary::dictionary_delete,
+            audio::list_input_devices,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FlowLocal")
