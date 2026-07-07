@@ -1,15 +1,19 @@
 #!/bin/bash
-# Phase 2 A/B cleanup-model benchmark.
+# Phase 2 A/B cleanup-model benchmark — Fix round 1 (model-outer / clip-inner).
 #
-# Runs the four spike WAVs through cleanup with three Ollama models:
-#   gemma3:4b | qwen2.5:7b-instruct | phi
+# Runs the four spike WAVs through cleanup with three Ollama models.
+# Iteration order: model-outer / clip-inner so Ollama keeps_alive stays warm
+# for all clip measurements within a model block.
+# One warm-up (priming) call is made per model before the timed clips start.
+#
+# Models: gemma3:4b | qwen2.5:7b-instruct | phi
+# phi is expected to hard-fail (K cache ABI error under Ollama 0.31.1).
 #
 # Output: latency (ms) + cleaned text for manual quality grading.
-# Results are appended to ../BENCHMARKS.md by the task author.
 #
 # Prerequisites:
 #   - whisper-cli on PATH with ggml-large-v3-turbo.bin in ../models/
-#   - Ollama at localhost:11434 with all three models already pulled
+#   - Ollama at localhost:11434 with models pulled
 #   - Python 3 on PATH
 #
 # Usage:  ./ab-cleanup.sh [--quiet]
@@ -78,36 +82,104 @@ print(json.dumps(data))
     echo "$((t1 - t0))|$cleaned"
 }
 
+# ── Raw Ollama call (for phi error detection + warm-up) ──────────────────────
+ollama_raw() {  # <model> <prompt> → full JSON response
+    local model="$1"
+    local prompt="$2"
+    curl -s "$OLLAMA_URL" -H 'Content-Type: application/json' -d "$(python3 -c '
+import json, sys
+data = {
+    "model": sys.argv[1],
+    "prompt": sys.argv[2],
+    "stream": False,
+    "options": {"temperature": 0.1},
+    "keep_alive": "10m",
+}
+print(json.dumps(data))
+' "$model" "$prompt")"
+}
+
 MODELS=("gemma3:4b" "qwen2.5:7b-instruct" "phi")
+WAVS=("short.wav" "onesentence.wav" "rambly.wav" "list.wav")
 
 echo "================================================================"
-echo "Phase 2 cleanup-model A/B benchmark"
+echo "Phase 2 cleanup-model A/B benchmark — Fix round 1"
+echo "Methodology: model-outer / clip-inner, one warm-up call per model"
 echo "Date: $(date '+%Y-%m-%d %H:%M')"
 echo "Machine: $(sysctl -n machdep.cpu.brand_string)"
 echo "Whisper model: $WHISPER_MODEL"
 echo "================================================================"
 echo
 
-for wav in short.wav onesentence.wav rambly.wav list.wav; do
-    echo "── $wav ──────────────────────────────────────────────────────────"
-    dur=$(python3 -c "import wave; w=wave.open('audio/$wav'); print(round(w.getnframes()/w.getframerate(),1))")
+# ── STT pass (all clips once, before LLM loop) ───────────────────────────────
+STT_TMPDIR=$(mktemp -d)
+trap 'rm -rf "$STT_TMPDIR"' EXIT
 
-    # STT once (warm resident assumed via pre-run).
-    printf "  Transcribing with %s… " "$WHISPER_MODEL"
-    raw_text=$(stt_transcript "$wav")
+echo "── STT pass (all clips) ─────────────────────────────────────────"
+for wav in "${WAVS[@]}"; do
+    printf "  Transcribing %s... " "$wav"
+    raw=$(stt_transcript "$wav")
+    printf '%s' "$raw" > "$STT_TMPDIR/$wav.txt"
     echo "done"
-    echo "  Raw: \"$raw_text\""
-    echo
+    echo "  Raw: \"$raw\""
+done
+echo
 
-    char_count=${#raw_text}
-    if [ "$char_count" -le 50 ]; then
-        echo "  [length gate: ≤50 chars — cleanup skipped for all models]"
-        echo
-        continue
+# ── LLM loop: model-outer / clip-inner ───────────────────────────────────────
+for model in "${MODELS[@]}"; do
+    echo "================================================================"
+    echo "=== $model ==="
+    echo "================================================================"
+
+    # ── phi: attempt a single test call and detect ABI error ──────────────
+    if [ "$model" = "phi" ]; then
+        echo "  Testing phi availability…"
+        phi_resp=$(ollama_raw "phi" "Hello.")
+        phi_error=$(echo "$phi_resp" | python3 -c '
+import json, sys
+try:
+    r = json.load(sys.stdin)
+    print(r.get("error", ""))
+except Exception:
+    print("parse_error")
+' 2>/dev/null || echo "parse_error")
+        phi_text=$(echo "$phi_resp" | python3 -c '
+import json, sys
+try:
+    r = json.load(sys.stdin)
+    print(r.get("response", "").strip())
+except Exception:
+    print("")
+' 2>/dev/null || echo "")
+
+        if [ -n "$phi_error" ] || [ -z "$phi_text" ]; then
+            echo "  [phi: hard-fails — K cache ABI incompatibility under Ollama 0.31.1, not tested]"
+            if [ -n "$phi_error" ]; then
+                echo "  Error: $phi_error"
+            fi
+            echo
+            continue
+        fi
     fi
 
-    for model in "${MODELS[@]}"; do
-        printf "  %-28s " "$model"
+    # ── Warm-up (priming) call — discard result ────────────────────────────
+    echo "  Warming up ${model}..."
+    llm_clean "$model" "Hello." > /dev/null
+    echo "  Warm."
+    echo
+
+    # ── Timed clips ───────────────────────────────────────────────────────
+    for wav in "${WAVS[@]}"; do
+        raw_text=$(cat "$STT_TMPDIR/$wav.txt")
+        char_count=${#raw_text}
+
+        printf "  %-16s (${char_count} ch)  " "$wav"
+
+        if [ "$char_count" -le 50 ]; then
+            echo "— gate (≤50 chars, cleanup skipped)"
+            continue
+        fi
+
         result=$(llm_clean "$model" "$raw_text")
         ms="${result%%|*}"
         cleaned="${result#*|}"
@@ -117,4 +189,4 @@ for wav in short.wav onesentence.wav rambly.wav list.wav; do
 done
 
 echo "================================================================"
-echo "Done. Paste the output above into BENCHMARKS.md."
+echo "Done. Extract warm ms numbers and update BENCHMARKS.md."

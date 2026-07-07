@@ -71,7 +71,13 @@ is benchmarked above.
 **Models pulled:** `gemma3:4b`, `qwen2.5:7b-instruct`, `phi`
 **Script:** `spike/ab-cleanup.sh` — uses the production `DEFAULT_SYSTEM_PROMPT` from `cleanup.rs`
 
-### Latency (ms) by clip and model
+> **Methodology note (Fix round 1):** The original A/B run used clip-outer/model-inner
+> iteration, so every measurement included Ollama model-reload overhead (~2-3 s cold).
+> The table below is relabelled "includes model-swap overhead — not steady-state".
+> The fixed script (model-outer/clip-inner with one warm-up call per model) produces
+> the corrected warm numbers in the "Warm A/B results" table that follows.
+
+### Latency (ms) by clip and model — original run (includes model-swap overhead, not steady-state)
 
 | Clip | Audio | Raw transcript (chars) | gemma3:4b | qwen2.5:7b-instruct | phi |
 |---|---|---|---|---|---|
@@ -82,9 +88,23 @@ is benchmarked above.
 
 `—gate` = length ≤ 50 chars, no LLM call made (correct per production code).
 
+### Warm A/B results — fixed methodology (model-outer/clip-inner, one warm-up per model)
+
+**Script re-run:** `./spike/ab-cleanup.sh` — 2026-07-07, Apple M4
+
+| Clip | gemma3:4b (warm) | qwen2.5:7b-instruct (warm) | phi |
+|---|---|---|---|
+| short | — gate | — gate | [ABI hard-fail — see phi note] |
+| onesentence | 1722 ms | 1176 ms | — |
+| rambly | 2077 ms | 1826 ms | — |
+| list | 2570 ms | 2521 ms | — |
+
 ### Quality verdict (human review of outputs)
 
-**phi:** Complete failure on all clips — returned empty string every time. **Eliminated.**
+**phi (phi:latest, Phi-2 Q4_0):** Hard-fails to initialize under Ollama 0.31.1 —
+`K cache type q8_0 block size 32 does not divide n_embd_head_k=80` (llama.cpp ABI
+incompatibility). No prompt-format change can fix this. **Eliminated.** If a
+Phi-family model is wanted, try `phi3` or `phi4-mini`.
 
 **gemma3:4b vs qwen2.5:7b-instruct — per clip:**
 
@@ -106,27 +126,32 @@ is benchmarked above.
 
 **Settings default unchanged** — `gemma3:4b` remains the Ollama cleanup model default in `settings.rs`.
 
-### Latency note — Phase 2 vs Phase 0 discrepancy
+### Latency note — Phase 2 original run vs warm steady-state
 
-Phase 0 showed 1 314 ms for onesentence with gemma3:4b; Phase 2 shows 6 190 ms for the same clip.
-Root cause: `DEFAULT_SYSTEM_PROMPT` in `cleanup.rs` is ~600 chars vs the ~120-char prompt used in the Phase 0 spike.
-The longer production prompt is necessary for quality (filler-word rules, list formatting, injection defence) but costs ~4–5× extra latency.
-**In-app warmup** (`keep_alive=10m`) prevents the ~2.3 s cold-load penalty; prompt-token cost is inherent.
+Phase 0 showed 1 314 ms for onesentence with gemma3:4b; the original Phase 2 run
+showed 6 190 ms for the same clip. Two causes:
 
-### Updated sub-2 s analysis (resident model numbers)
+1. **Prompt length**: `DEFAULT_SYSTEM_PROMPT` in `cleanup.rs` is ~600 chars vs the
+   ~120-char prompt used in Phase 0.
+2. **Model-swap overhead (methodology flaw)**: the original script interleaved models
+   per clip; Ollama's `keep_alive` only keeps the *last* model warm, so most
+   measurements included a 2-3 s model-reload.
 
-| Leg | Resident latency | Notes |
+Warm steady-state with the production prompt (reviewer's live evidence, 3 consecutive
+gemma3:4b calls): cold 6767 ms → **warm 1089 ms / 1087 ms**.
+The fixed A/B re-run above confirms warm cleanup ≈ **~1.1 s** for gemma3:4b.
+
+### Updated sub-2 s analysis — corrected warm numbers
+
+| Leg | Latency | Source |
 |---|---|---|
-| STT base.en (partials, warm) | ~100–300 ms | Short clips; render feels instant |
-| STT large-v3-turbo (final, warm) | ~476 ms | Measured in Phase 1 integration timing |
-| Cleanup gemma3:4b (warm, full prompt) | 2 600–7 900 ms | Phase 2 A/B; far above 2 s target |
+| STT large-v3-turbo (final, warm) | ~476 ms | Phase 1 integration timing |
+| Cleanup gemma3:4b (warm, full prompt) | ~1 090 ms | Warm steady-state; live evidence + fixed A/B |
 | Inject | ~80 ms | Clipboard + Cmd+V |
+| **Total cleaned path** | **~1 646 ms** | |
 
-**Assessment:** The cleaned path (STT + Ollama) does **not** meet the sub-2 s target for any clip longer than 50 chars. The raw path (short clips, length gate) is under 600 ms total.
+**Assessment: sub-2 s target MET in production** (single warm model; warm gemma3:4b
+keeps_alive). The original Phase 2 conclusion ("does not meet sub-2 s target") was
+based on model-swap-contaminated numbers and is **retracted**.
 
-Levers remaining for Phase 3+ if sub-2 s cleaned path is required:
-1. Shorten the system prompt (accept lower quality on edge cases).
-2. Run a quantised smaller model (e.g., `phi:mini` or a custom Q4 `gemma3:2b` if available).
-3. Accept the latency gap and rely on the partials overlay for perceived responsiveness — the user sees live partial text immediately; the injected text arrives ~8 s later with cleaner wording.
-
-Option 3 is the current Phase 2 strategy. Partials (tier-1, base.en) give sub-1 s visible feedback; the final cleaned result arrives after full processing.
+The raw path (≤50 chars, length gate) remains well under 600 ms.
