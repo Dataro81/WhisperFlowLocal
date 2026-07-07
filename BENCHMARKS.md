@@ -114,14 +114,14 @@ Phi-family model is wanted, try `phi3` or `phi4-mini`.
 | rambly | Removed "like", "you know"; dropped opening "So" | Removed "like", "you know"; kept "So" | Tie (style preference) |
 | list | All items as prose, "And" removed from fourth item; correct content preservation | Formatted as **numbered list** per rule 5; perfect structure | qwen2 |
 
-**gemma3:4b:** Consistent quality, acceptable latency variance (2.6–7.9 s). Does NOT auto-format spoken lists as numbered lists (emits prose). Content preservation is solid.
+**gemma3:4b:** Consistent quality, low warm-latency variance (1.7–2.6 s warm; the original run's 2.6–7.9 s spread included model-swap overhead). Does NOT auto-format spoken lists as numbered lists (emits prose). Content preservation is solid.
 
-**qwen2.5:7b-instruct:** Better list formatting (correct rule 5 application). Wildly variable latency: 1.9 s on rambly but 10 s on list — unpredictable for a UX target. Not suitable as default.
+**qwen2.5:7b-instruct:** Better list formatting (correct rule 5 application). Warm latency 1.2–2.5 s — competitive; the original run's "1.9 s vs 10 s" swing was model-swap overhead, not steady-state behaviour.
 
 ### Recommended default: `gemma3:4b` (unchanged)
 
 - `phi` is a non-starter.
-- `qwen2.5:7b-instruct` has better list formatting but its tail latency (10 s) is unacceptable and unpredictable.
+- `qwen2.5:7b-instruct` has better list formatting and competitive warm latency (the original 10 s tail was swap overhead); it stays non-default for v1 — larger resident footprint (7B vs 4B) and gemma3:4b's more consistent output style. Worth revisiting for list-heavy dictation.
 - `gemma3:4b` provides the most consistent quality-vs-latency tradeoff.
 
 **Settings default unchanged** — `gemma3:4b` remains the Ollama cleanup model default in `settings.rs`.
