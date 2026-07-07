@@ -179,6 +179,54 @@ Levers to close the remaining ~0.2–0.3 s gap (Phase 3+):
 3. The partials overlay already gives sub-1 s perceived feedback while the final
    cleaned text lands.
 
+## I2 list-formatting re-verify — 2026-07-07
+
+`DEFAULT_SYSTEM_PROMPT` rule 5 was strengthened with an explicit one-shot example:
+> input: "first do X second do Y third do Z" → output: "1. Do X\n2. Do Y\n3. Do Z"
+
+Live re-verify with `gemma3:4b` (2 runs, list transcript — same clip as Phase 2 A/B):
+
+```
+Transcript: "Here's what we need to do. First, update the deployment script.
+Second, test it on staging. Third, roll it out to production.
+And fourth, monitor the error rates for 24 hours."
+```
+
+Run 1 output:
+```
+Here's what we need to do. First, update the deployment script.
+Second, test it on staging.
+Third, roll it out to production.
+And fourth, monitor the error rates for 24 hours.
+```
+
+Run 2 output: identical.
+
+**Result: PARTIAL IMPROVEMENT.**
+- Before fix: all items on one line (pure prose).
+- After fix: each item on its own line (newline-separated, structured).
+- Still uses "First/Second/Third/And fourth" ordinals rather than "1./2./3./4." numbers.
+- The preamble sentence "Here's what we need to do." is preserved (preamble-drop bug fixed).
+
+The one-shot example improved line separation but did not convert ordinal words to numbers.
+The updated DEFAULT_SYSTEM_PROMPT is **kept** (newline-separation is a genuine improvement).
+
+**Full numbered-list formatting (1./2./3./4.) requires `qwen2.5:7b-instruct`** — one settings
+change away (Settings → Ollama model → `qwen2.5:7b-instruct`), same warm latency profile.
+
+## Partial ticker join latency (I3 fix — 2026-07-07)
+
+Before fix: the tick loop slept 1 000 ms per iteration; `on_press_end`'s ticker join added
+avg ~500 ms / worst-case ~1 000 ms to the final pipeline path.
+
+After fix: sleep split into 20×50 ms slices, each checking `stop_flag`.
+Join latency after `stop_flag.store(true)`: **≤ 50 ms** (bounded, not avg).
+Tick cadence unchanged at ~1 s between inferences.
+
+| Stage | Before | After |
+|---|---|---|
+| Ticker join (on_press_end) | avg 500 ms / worst 1 000 ms | ≤ 50 ms |
+
 ## Phase 4 — Command Mode (Task 6.1)
 
 **Machine:** Apple M4 · **Date:** 2026-07-07 · **Ollama 0.31.1** · model: `gemma3:4b`
